@@ -4,6 +4,8 @@
 
 Project Search adds file, symbol, and text search to the OpenChamber sidebar. Search is scoped to the current workspace, including when a session is open in a separate Git worktree.
 
+<img src="assets/text-search.png" alt="Project Search in Text mode, with matches highlighted and grouped by file" width="597">
+
 ## Install
 
 OpenChamber 2.8.0 or newer is required.
@@ -39,6 +41,8 @@ For example, Homebrew can install `rg` and `ast-index` with `brew install ripgre
 - **CodeGraph** and **ast-index** select a provider explicitly. An empty result or unavailable selected provider does not trigger a fallback. The panel reports why an appropriate index is unavailable; file and text search remain available.
 - If CodeGraph reports that its index may be stale, the panel shows a warning and searches the available data. Check and update the index from a terminal with `codegraph status` and `codegraph sync`. If a full rebuild is needed, CodeGraph will suggest `codegraph index`. Initialize an index separately for a new workspace with `codegraph init`, if needed.
 - The panel does not determine whether an `ast-index` index is up to date. Use **Create index** or **Update index** in the panel to build or update it explicitly.
+
+<img src="assets/symbol-search.png" alt="Project Search in Files &amp; Symbols mode, showing matching code declarations from CodeGraph" width="597">
 
 ## Build and checks
 
