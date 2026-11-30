@@ -1,0 +1,387 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import { access, lstat, open, realpath, stat } from "node:fs/promises";
+import path from "node:path";
+import type { SearchHit, SearchRequest, SearchResponse, StatusResponse, SymbolProvider, ToolStatus } from "../shared/protocol";
+
+const MAX_OUTPUT = 8 * 1024 * 1024;
+const MAX_RESULTS = 100;
+const SEARCH_TIMEOUT = 15_000;
+const INDEX_DEADLINE = 12_000;
+const PREVIEW_LIMIT = 8 * 1024 * 1024;
+const running = new Map<string, Set<ChildProcess>>();
+const indexing = new Set<string>();
+const searches = new Map<string, Set<{ cancelled: boolean }>>();
+
+type CommandResult = { code: number | null; output: string; stderr: string; limited: boolean; missing: boolean };
+
+async function command(
+  executable: "rg" | "ast-index" | "codegraph",
+  args: string[],
+  cwd: string,
+  id?: string,
+  timeout = SEARCH_TIMEOUT,
+): Promise<CommandResult> {
+  return new Promise((resolve) => {
+    const child = spawn(executable, args, {
+      cwd,
+      shell: false,
+      env: { ...process.env, AST_INDEX_WALK_UP: "0" },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    if (id) {
+      const children = running.get(id) ?? new Set();
+      children.add(child);
+      running.set(id, children);
+    }
+    const chunks: Buffer[] = [];
+    const errors: Buffer[] = [];
+    let size = 0;
+    let errorSize = 0;
+    let limited = false;
+    let missing = false;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    const stop = () => {
+      child.kill();
+      killTimer = setTimeout(() => child.kill("SIGKILL"), 250);
+    };
+    const timer = setTimeout(() => {
+      limited = true;
+      stop();
+    }, timeout);
+    child.stdout?.on("data", (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > MAX_OUTPUT) {
+        if (!limited) stop();
+        limited = true;
+      } else chunks.push(chunk);
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      if (errorSize < 64 * 1024) errors.push(chunk.subarray(0, 64 * 1024 - errorSize));
+      errorSize += chunk.length;
+    });
+    child.on("error", (error: NodeJS.ErrnoException) => {
+      missing = error.code === "ENOENT";
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      if (id) {
+        const children = running.get(id);
+        children?.delete(child);
+        if (!children?.size) running.delete(id);
+      }
+      resolve({ code, output: Buffer.concat(chunks).toString("utf8"), stderr: Buffer.concat(errors).toString("utf8"), limited, missing });
+    });
+  });
+}
+
+export function cancel(id: string): void {
+  for (const search of searches.get(id) ?? []) search.cancelled = true;
+  for (const child of running.get(id) ?? []) child.kill();
+}
+
+function inside(root: string, target: string): boolean {
+  const rel = path.relative(root, target);
+  return rel === "" || (!rel.startsWith(`..${path.sep}`) && rel !== ".." && !path.isAbsolute(rel));
+}
+
+export async function directory(value: unknown): Promise<string> {
+  if (typeof value !== "string" || !path.isAbsolute(value) || value.includes("\0")) throw new Error("Invalid directory");
+  const root = await realpath(value);
+  if (!(await stat(root)).isDirectory()) throw new Error("Invalid directory");
+  if (root.split(path.sep).includes(".git")) throw new Error("Invalid directory");
+  return root;
+}
+
+async function safePath(root: string, value: string, kind?: "file" | "directory"): Promise<string> {
+  if (!value || value.includes("\0")) throw new Error("Invalid path");
+  const target = path.resolve(root, value);
+  const relative = path.relative(root, target);
+  if (!inside(root, target) || relative.split(path.sep).includes(".git")) throw new Error("Invalid path");
+  // Reject symlinks even when they point inside: recursive rg never follows them either.
+  let current = root;
+  for (const part of relative.split(path.sep).filter(Boolean)) {
+    current = path.join(current, part);
+    if ((await lstat(current)).isSymbolicLink()) throw new Error("Invalid path");
+  }
+  const resolved = await realpath(target);
+  if (!inside(root, resolved) || resolved.split(path.sep).includes(".git")) throw new Error("Invalid path");
+  const info = await stat(resolved);
+  if (kind === "file" && !info.isFile()) throw new Error("Invalid file");
+  if (kind === "directory" && !info.isDirectory()) throw new Error("Invalid directory");
+  return resolved;
+}
+
+function relative(root: string, value: string): string {
+  return path.relative(root, value).split(path.sep).join("/");
+}
+
+const CAMEL_WORD = /[A-Z]+(?=[A-Z][a-z]|$)|[A-Z]?[a-z]+|[0-9]+/g;
+
+function score(file: string, query: string): number {
+  const q = query.toLowerCase();
+  const name = path.posix.basename(file);
+  const stem = name.replace(/\.[^.]+$/, "");
+  const lower = file.toLowerCase();
+  if (name.toLowerCase() === q || stem.toLowerCase() === q || lower === q) return 0;
+  if (lower.includes(q)) return 1;
+  const words = (stem.match(CAMEL_WORD) ?? []).map((word) => word.toLowerCase());
+  const parts = query.match(CAMEL_WORD) ?? [];
+  if (
+    parts.length > 1 && parts.join("") === query &&
+    words.some((_, start) => parts.every((part, index) => words[start + index]?.startsWith(part.toLowerCase())))
+  ) return 2;
+  const initials = words.map((word) => word[0]).join("");
+  return initials.includes(q) ? 3 : Infinity;
+}
+
+async function indexStatus(root: string, timeout = SEARCH_TIMEOUT, id?: string): Promise<ToolStatus> {
+  const result = await command("ast-index", ["db-path"], root, id, timeout);
+  if (result.missing) return { state: "missing", message: "ast-index is not installed" };
+  if (result.limited) return { state: "error", message: "Locating the index timed out" };
+  if (result.code !== 0) return { state: "error", message: "Could not locate the index" };
+  const db = result.output.trim();
+  if (!path.isAbsolute(db) || db.includes("\n")) return { state: "error", message: "Invalid index path" };
+  try {
+    if (!(await stat(db)).isFile()) return { state: "no-index", message: "Index not found" };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: "no-index", message: "Index not found" };
+    return { state: "error", message: "Could not access the index" };
+  }
+  return { state: "ready" };
+}
+
+async function codeGraphStatus(root: string, id?: string): Promise<ToolStatus> {
+  const hint = "Run codegraph status, codegraph sync, or codegraph init in a terminal as appropriate.";
+  const result = await command("codegraph", ["status", "--json", root], root, id, 5_000);
+  if (result.missing) return { state: "missing", message: "codegraph is not installed" };
+  if (result.code !== 0 || result.limited) return { state: "error", message: `Could not read CodeGraph status. ${hint}` };
+  try {
+    const data = JSON.parse(result.output);
+    if (!data.initialized) return { state: "no-index", message: `CodeGraph index not found. ${hint}` };
+    if (typeof data.projectPath !== "string" || await realpath(data.projectPath) !== await realpath(root) || data.worktreeMismatch) {
+      return { state: "no-index", message: `CodeGraph index belongs to another worktree. ${hint}` };
+    }
+    const db = path.join(root, ".codegraph", "codegraph.db");
+    if (!(await stat(db)).isFile()) throw new Error("Invalid index");
+    await access(db);
+    if (!["complete", "partial"].includes(data.index?.state)) throw new Error("Index is not readable");
+    const pending = data.pendingChanges;
+    const stale = !!data.rebuildInProgress || !!data.index.reindexRecommended ||
+      data.index.state !== "complete" || Number(data.index.filesNeedingReindex) > 0 ||
+      ["added", "modified", "removed"].some((key) => Number(pending?.[key]) > 0);
+    return stale ? { state: "ready", stale: true, message: `CodeGraph index may be stale. ${hint}` } : { state: "ready" };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: "no-index", message: `CodeGraph index not found. ${hint}` };
+    return { state: "error", message: `CodeGraph index is not readable. ${hint}` };
+  }
+}
+
+function resolveProvider(codeGraph: ToolStatus, astIndex: ToolStatus): SymbolProvider {
+  if (codeGraph.state === "ready") return "codegraph";
+  if (astIndex.state === "ready") return "ast-index";
+  return codeGraph.state === "missing" && astIndex.state !== "missing" ? "ast-index" : "codegraph";
+}
+
+export async function status(root: string): Promise<StatusResponse> {
+  const [rg, astIndex, codeGraph] = await Promise.all([command("rg", ["--version"], root), indexStatus(root), codeGraphStatus(root)]);
+  return {
+    rg: rg.missing ? { state: "missing", message: "rg is not installed" } : rg.code === 0 ? { state: "ready" } : { state: "error", message: "Could not run rg" },
+    astIndex,
+    codeGraph,
+    symbolProvider: resolveProvider(codeGraph, astIndex),
+  };
+}
+
+export async function index(root: string): Promise<ToolStatus> {
+  // A single process serializes all index mutations, including aliases of a worktree.
+  if (indexing.size) return { state: "error", message: "Indexing is already in progress" };
+  indexing.add(root);
+  try {
+    const started = Date.now();
+    const state = await indexStatus(root, 3_000);
+    if (state.message === "Locating the index timed out") return { state: "error", message: "Locating the index timed out. Run ast-index rebuild or ast-index update in a terminal, then retry." };
+    if (state.state !== "ready" && state.state !== "no-index") return state;
+    const remaining = Math.max(1, INDEX_DEADLINE - (Date.now() - started));
+    const result = await command("ast-index", [state.state === "ready" ? "update" : "rebuild", "--local"], root, undefined, remaining);
+    return result.missing ? { state: "missing", message: "ast-index is not installed" }
+      : result.code === 0 && !result.limited ? { state: "ready" }
+        : result.limited ? { state: "error", message: "Indexing exceeded the time limit. Run ast-index rebuild or ast-index update in a terminal, then retry." }
+          : { state: "error", message: "Indexing failed. Run ast-index rebuild or ast-index update in a terminal, then retry." };
+  } finally {
+    indexing.delete(root);
+  }
+}
+
+function decode(value: { text?: string; bytes?: string } | undefined): string {
+  if (typeof value?.text === "string") return value.text;
+  if (typeof value?.bytes === "string") return Buffer.from(value.bytes, "base64").toString("utf8");
+  return "";
+}
+
+function textSnippet(
+  lines: { text?: string; bytes?: string },
+  submatches: { start: number; end: number }[],
+): { column: number; snippet: string; matchRanges: { start: number; end: number }[] } {
+  const bytes = typeof lines.bytes === "string" ? Buffer.from(lines.bytes, "base64") : Buffer.from(lines.text ?? "");
+  const text = bytes.toString("utf8").replace(/[\r\n]+$/, "");
+  let byteOffset = 0;
+  let textOffset = 0;
+  const ranges = submatches.map(({ start, end }) => {
+    textOffset += bytes.subarray(byteOffset, start).toString("utf8").length;
+    const from = textOffset;
+    textOffset += bytes.subarray(start, end).toString("utf8").length;
+    byteOffset = end;
+    return { start: from, end: textOffset };
+  });
+  const first = ranges[0] ?? { start: 0, end: 0 };
+  const column = Array.from(bytes.subarray(0, submatches[0]?.start ?? 0).toString("utf8")).length + 1;
+  const limit = 1000;
+  let start = Math.max(0, first.start - Math.floor(Math.max(0, limit - (first.end - first.start)) / 2));
+  let end = Math.min(text.length, start + limit);
+  start = Math.max(0, end - limit);
+  // Avoid cutting a UTF-16 surrogate pair at either edge of the window.
+  if (start > 0 && /[\uDC00-\uDFFF]/.test(text[start])) start--;
+  if (end < text.length && /[\uDC00-\uDFFF]/.test(text[end])) end--;
+  const prefix = start > 0 ? "…" : "";
+  const snippet = prefix + text.slice(start, end) + (end < text.length ? "…" : "");
+  const matchRanges = ranges.flatMap((range) => {
+    const from = Math.max(start, range.start);
+    const to = Math.min(end, range.end);
+    return from < to ? [{ start: from - start + prefix.length, end: to - start + prefix.length }] : [];
+  });
+  return { column, snippet, matchRanges };
+}
+
+export async function search(root: string, request: SearchRequest): Promise<SearchResponse> {
+  const token = { cancelled: false };
+  const active = searches.get(request.id) ?? new Set();
+  active.add(token);
+  searches.set(request.id, active);
+  try {
+    return await searchImpl(root, request, token);
+  } finally {
+    active.delete(token);
+    if (!active.size) searches.delete(request.id);
+  }
+}
+
+async function searchImpl(root: string, request: SearchRequest, token: { cancelled: boolean }): Promise<SearchResponse> {
+  if (!request.query || request.query.length > 1024 || request.query.includes("\0")) return { state: "error", results: [], message: "Invalid query" };
+  const target = request.filter ? await safePath(root, request.filter.path, request.filter.kind) : root;
+  // Explicit rg paths bypass ignore rules. Traverse from the root in Project mode
+  // and apply the action filter to hits instead.
+  const targetArg = request.scope === "project" || target === root ? "." : `./${relative(root, target)}`;
+  const common = ["--no-config", "--no-follow", "--no-messages", "--glob", "!.git", "--glob", "!.git/**", ...(request.scope === "all" ? ["--hidden", "--no-ignore"] : [])];
+  if (request.group === "symbols") {
+    const engine = request.symbolEngine ?? "auto";
+    if (token.cancelled) return { state: "error", results: [], symbolProvider: engine === "auto" ? "codegraph" : engine, message: "Search cancelled" };
+    const [codeGraph, astIndex] = await Promise.all([
+      engine !== "ast-index" ? codeGraphStatus(root, request.id) : Promise.resolve(undefined),
+      engine !== "codegraph" ? indexStatus(root, SEARCH_TIMEOUT, request.id) : Promise.resolve(undefined),
+    ]);
+    const symbolProvider = engine === "auto" ? resolveProvider(codeGraph!, astIndex!) : engine;
+    if (token.cancelled) return { state: "error", results: [], symbolProvider, message: "Search cancelled" };
+    const current = symbolProvider === "codegraph" ? codeGraph! : astIndex!;
+    if (current.state !== "ready") return { ...current, results: [], symbolProvider };
+    const result = symbolProvider === "codegraph"
+      ? await command("codegraph", ["query", "--json", "--limit", "1000", "--path", root, "--", request.query], root, request.id)
+      : await command("ast-index", ["--local", "symbol", "--fuzzy", "--format", "json", "--limit", "1000", "--", request.query], root, request.id);
+    if (token.cancelled) return { state: "error", results: [], symbolProvider, message: "Search cancelled" };
+    if (result.missing) return { state: "missing", results: [], symbolProvider, message: `${symbolProvider} is not installed` };
+    if (result.code !== 0 || result.limited) return { state: "error", results: [], symbolProvider, message: "Symbol search failed or timed out" };
+    try {
+      const parsed = JSON.parse(result.output);
+      const items = symbolProvider === "codegraph"
+        ? (Array.isArray(parsed) ? parsed.map((entry) => entry?.node).filter((node) => node && !["file", "import"].includes(node.kind)).map((node) => ({ path: node.filePath, name: node.name, kind: node.kind, line: node.startLine })) : null)
+        : parsed.items;
+      if (!Array.isArray(items)) throw new Error("Invalid index response");
+      const results: SearchHit[] = [];
+      for (const item of items) {
+        if (typeof item.path !== "string" || typeof item.name !== "string") continue;
+        try {
+          const file = await safePath(root, item.path, "file");
+          if (!inside(target, file) && target !== file) continue;
+          results.push({ path: relative(root, file), name: item.name, kind: item.kind, line: item.line, exact: item.name.toLowerCase() === request.query.toLowerCase() });
+          if (results.length > MAX_RESULTS) break;
+        } catch { /* Ignore stale or unsafe index entries. */ }
+      }
+      return { ...current, results: results.slice(0, MAX_RESULTS), symbolProvider, truncated: results.length > MAX_RESULTS || (symbolProvider === "codegraph" ? parsed.length >= 1000 || /results truncated/i.test(result.stderr) : !!parsed.pagination?.truncated) };
+    } catch {
+      return { state: "error", results: [], symbolProvider, message: "Invalid index response" };
+    }
+  }
+  const args = request.group === "files"
+    ? ["--files", "--null", ...common, "--", targetArg]
+    : ["--json", "--fixed-strings", "--ignore-case", ...common, "-e", request.query, "--", targetArg];
+  const result = await command("rg", args, root, request.id);
+  if (result.missing) return { state: "missing", results: [], message: "rg is not installed" };
+  if (result.code !== 0 && result.code !== 1 && !result.limited) return { state: "error", results: [], message: "Search failed" };
+  const results: SearchHit[] = [];
+  if (request.group === "files") {
+    const candidates = result.output.split("\0").filter(Boolean).flatMap((entry) => {
+      const absolute = path.resolve(root, entry);
+      const file = relative(root, absolute);
+      if (!inside(root, absolute) || !inside(target, absolute) || file.split("/").includes(".git")) return [];
+      const rank = score(file, request.query);
+      return Number.isFinite(rank) ? [{ file, rank }] : [];
+    });
+    candidates.sort((a, b) => a.rank - b.rank || a.file.localeCompare(b.file));
+    for (const candidate of candidates) {
+      try {
+        const absolute = await safePath(root, candidate.file, "file");
+        results.push({ path: relative(root, absolute), exact: candidate.rank === 0 });
+        if (results.length > MAX_RESULTS) break;
+      } catch { /* File disappeared or is unsafe. */ }
+    }
+  } else {
+    for (const line of result.output.split("\n")) {
+      if (!line) continue;
+      try {
+        const item = JSON.parse(line);
+        if (item.type !== "match") continue;
+        const absolute = await safePath(root, decode(item.data.path), "file");
+        if (!inside(target, absolute)) continue;
+        const file = relative(root, absolute);
+        results.push({ path: file, line: item.data.line_number, ...textSnippet(item.data.lines, item.data.submatches ?? []) });
+        if (results.length > MAX_RESULTS) break;
+      } catch { /* Ignore incomplete JSON and inaccessible files. */ }
+    }
+  }
+  return { state: "ready", results: results.slice(0, MAX_RESULTS), truncated: result.limited || results.length > MAX_RESULTS };
+}
+
+export class PreviewError extends Error {}
+
+export async function preview(root: string, value: string, line?: number): Promise<{ startLine: number; lines: string[] }> {
+  const file = await safePath(root, value, "file");
+  const handle = await open(file, "r");
+  try {
+    const buffer = Buffer.alloc(PREVIEW_LIMIT + 1);
+    let bytesRead = 0;
+    while (bytesRead < buffer.length) {
+      const read = await handle.read(buffer, bytesRead, buffer.length - bytesRead, bytesRead);
+      if (!read.bytesRead) break;
+      bytesRead += read.bytesRead;
+    }
+    const truncated = bytesRead > PREVIEW_LIMIT;
+    const data = buffer.subarray(0, Math.min(bytesRead, PREVIEW_LIMIT));
+    if (data.includes(0)) throw new PreviewError("Cannot preview a binary file.");
+    let text: string;
+    try {
+      text = new TextDecoder("utf-8", { fatal: true }).decode(data, { stream: truncated });
+    } catch {
+      throw new PreviewError("Cannot preview a file that is not UTF-8 text.");
+    }
+    const lines = text.split(/\r?\n/);
+    if (truncated) lines.pop();
+    const requestedLine = Number.isSafeInteger(line) && line! > 0 ? line! : 1;
+    if (requestedLine > lines.length) {
+      throw new PreviewError(truncated ? "The requested line is beyond the 8 MiB preview limit." : "The requested line does not exist.");
+    }
+    const startLine = Math.max(1, requestedLine - 10);
+    return { startLine, lines: lines.slice(startLine - 1, startLine + 19).map((item) => item.slice(0, 2000)) };
+  } finally {
+    await handle.close();
+  }
+}

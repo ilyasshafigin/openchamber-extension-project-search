@@ -1,0 +1,65 @@
+:root { color-scheme: light dark; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--oc-bg); color: var(--oc-fg); font: inherit; }
+button, input, select { font: inherit; }
+button { cursor: pointer; }
+button:disabled { cursor: default; opacity: .55; }
+button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible { outline: 2px solid var(--oc-focus, var(--oc-primary)); outline-offset: 2px; }
+.panel { min-width: 0; max-width: 720px; margin: 0 auto; padding: 18px 14px 28px; }
+h2 { margin: 0; font-size: 13px; font-weight: 650; }
+p { margin: 0; }
+.search-area { padding: 10px; border: 1px solid var(--oc-border); border-radius: 10px; background: var(--oc-elevated, var(--oc-bg)); }
+.search-wrap .oc-sdk-search .oc-sdk-input { min-height: 36px; }
+.mode-row { display: flex; gap: 3px; margin-top: 10px; padding: 3px; border-radius: 6px; background: var(--oc-bg); }
+.mode-button { flex: 1; min-width: 0; padding: 7px 5px; border: 1px solid transparent; border-radius: 4px; background: transparent; color: var(--oc-muted); font-size: 11px; font-weight: 600; }
+.mode-button:hover { background: var(--oc-hover); color: var(--oc-fg); }
+.mode-button[aria-pressed="true"] { border-color: var(--oc-border); background: var(--oc-elevated, var(--oc-bg)); color: var(--oc-fg); }
+.scope-row { display: flex; align-items: center; justify-content: flex-end; gap: 10px; margin-top: 10px; }
+.scope-label { color: var(--oc-muted); font-size: 11px; font-weight: 600; }
+select { max-width: 70%; padding: 5px 24px 5px 8px; border: 1px solid var(--oc-border); border-radius: 5px; background: var(--oc-bg); color: var(--oc-fg); font-size: 12px; }
+.filter-area:not(:empty) { display: flex; align-items: center; gap: 8px; margin-top: 9px; padding: 8px; border-radius: 6px; background: var(--oc-selection, var(--oc-hover)); }
+.filter-label { flex: 1; min-width: 0; font-size: 11px; line-height: 1.4; overflow-wrap: anywhere; }
+.small-button { flex: none; padding: 5px 8px; border: 1px solid var(--oc-border); border-radius: 5px; background: var(--oc-bg); color: var(--oc-fg); font-size: 11px; }
+.small-button:hover, .text-button:hover { background: var(--oc-hover); }
+.content { margin-top: 17px; }
+.group { padding: 12px 0; border-top: 1px solid var(--oc-border); }
+.group-head, .preview-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.symbol-controls { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
+.symbol-controls select { min-width: 0; }
+.count { color: var(--oc-muted); font-size: 11px; }
+.text-button { margin-left: auto; padding: 4px 6px; border: 0; border-radius: 4px; background: transparent; color: var(--oc-primary-text, var(--oc-fg)); font-size: 11px; }
+.empty, .result-note { padding: 7px 3px; color: var(--oc-muted); font-size: 11px; line-height: 1.5; }
+.result-note { padding-top: 9px; }
+.hit { display: block; width: 100%; min-width: 0; padding: 8px; border: 0; border-radius: 6px; background: transparent; color: var(--oc-fg); text-align: left; }
+.hit:hover { background: var(--oc-hover); }
+.hit.selected { background: var(--oc-selection); color: var(--oc-selection-fg, var(--oc-fg)); }
+.hit-title, .hit-path, .hit-snippet { display: block; overflow-wrap: anywhere; }
+.hit-title { font-size: 12px; font-weight: 600; line-height: 1.4; }
+.hit-kind { margin-left: 7px; color: var(--oc-muted); font-size: 10px; font-weight: 400; }
+.hit-path { margin-top: 2px; color: var(--oc-muted); font-size: 11px; line-height: 1.4; }
+.hit-snippet { margin-top: 4px; color: var(--oc-muted); font-family: ui-monospace, monospace; font-size: 11px; line-height: 1.4; white-space: pre-wrap; }
+.hit-snippet mark { border-radius: 2px; background: color-mix(in srgb, var(--oc-primary) 28%, transparent); color: var(--oc-fg); }
+.file-group { margin-top: 4px; }
+.file-group summary { padding: 7px 5px; color: var(--oc-muted); font-size: 11px; line-height: 1.4; overflow-wrap: anywhere; cursor: pointer; }
+.file-group .hit { padding-left: 14px; }
+.notice { padding: 9px; border-radius: 6px; background: var(--oc-elevated, var(--oc-bg)); color: var(--oc-muted); font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
+.stale-notice { margin: 6px 0; }
+.tool-message { white-space: pre-wrap; }
+.notice .small-button { margin-top: 8px; }
+.install { display: block; margin-top: 5px; color: var(--oc-fg); font-size: 11px; overflow-wrap: anywhere; }
+.status-error { margin-bottom: 12px; border: 1px solid var(--oc-border); }
+.status-error .small-button { margin-left: 8px; }
+.preview { margin-bottom: 16px; padding: 12px; border: 1px solid var(--oc-border); border-radius: 9px; background: var(--oc-elevated, var(--oc-bg)); }
+.preview-path { color: var(--oc-muted); font-size: 11px; line-height: 1.4; overflow-wrap: anywhere; }
+.preview-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 10px 0; }
+.copy-status { color: var(--oc-muted); font-size: 11px; }
+.code { max-height: 320px; overflow: auto; padding: 8px 0; border: 1px solid var(--oc-border); border-radius: 6px; background: var(--oc-bg); font: 11px/1.6 ui-monospace, monospace; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+.code-line { display: flex; min-width: max-content; padding-right: 12px; }
+.code-line.current { background: var(--oc-selection); }
+.line-number { width: 42px; flex: none; padding: 0 10px 0 5px; color: var(--oc-muted); text-align: right; user-select: none; }
+.line-content { white-space: pre; }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+html[data-touch="true"] .search-wrap .oc-sdk-search .oc-sdk-input { min-height: 44px; padding-right: 48px; font-size: 16px; }
+html[data-touch="true"] .search-wrap .oc-sdk-search-clear { width: 44px; height: 44px; right: 0; }
+html[data-touch="true"] select { min-height: 44px; font-size: 16px; }
+html[data-touch="true"] .mode-button, html[data-touch="true"] .small-button, html[data-touch="true"] .text-button, html[data-touch="true"] .hit, html[data-touch="true"] .file-group summary { min-height: 44px; }

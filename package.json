@@ -1,0 +1,36 @@
+{
+  "name": "project-search",
+  "version": "0.2.0",
+  "description": "Find files, symbols, and text in the current OpenChamber workspace",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ilyasshafigin/openchamber-extension-project-search.git"
+  },
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "openchamber-guest-bundle panel/main.ts panel/main.js && openchamber-guest-bundle --node service/main.ts service/main.js",
+    "check": "tsc --noEmit",
+    "test": "bun test",
+    "guest-check": "openchamber-guest-check"
+  },
+  "openchamber": {
+    "apiVersion": 1,
+    "engines": { "openchamber": ">=2.8.0" },
+    "id": "project-search",
+    "name": "Project Search",
+    "icon": "assets/search.svg",
+    "contributes": {
+      "panel": { "entry": "panel/index.html", "mobile": true },
+      "actions": [
+        { "id": "search-project", "label": "Project Search", "where": "session", "mode": "open", "icon": "assets/search.svg" },
+        { "id": "search-selection", "label": "Search in project", "where": "selection", "mode": "open", "icon": "assets/search.svg" },
+        { "id": "search-here", "label": "Search here", "where": "file", "mode": "open", "icon": "assets/search.svg" }
+      ],
+      "service": { "entry": "service/main.js", "runtime": "host", "permissions": { "exec": ["rg", "codegraph", "ast-index"] } }
+    }
+  },
+  "dependencies": { "@openchamber/sdk": "2.8.0" },
+  "devDependencies": { "@types/bun": "1.3.12", "typescript": "5.9.3" }
+}
