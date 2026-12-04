@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { spawn } from "node:child_process";
 import { createServer } from "node:net";
+import { MAX_FILE_MASK_LENGTH } from "../shared/protocol";
 
 test("HTTP service authenticates health and rejects unsafe paths", async () => {
   const listener = createServer();
@@ -44,6 +45,20 @@ test("HTTP service authenticates health and rejects unsafe paths", async () => {
       body: JSON.stringify({ id: "test", directory: import.meta.dir, query: "test", scope: "project", group: "files", symbolEngine: null }),
     });
     expect(invalidEngine.status).toBe(400);
+    const searchRequest = { id: "test", directory: import.meta.dir, query: "test", scope: "project", group: "text" };
+    const post = (textOptions: unknown) => fetch(base + "/search", {
+      method: "POST",
+      headers: { authorization: "Bearer test-secret", "content-type": "application/json" },
+      body: JSON.stringify({ ...searchRequest, textOptions }),
+    });
+    for (const options of [null, [], "x", { matchCase: "true" }, { wholeWord: 1 }, { regex: "true" }, { regex: null }, { include: 1 },
+      { include: "!*.ts" }, { exclude: " !*.ts" }, { include: "x\n" }, { include: "x\r" },
+      { exclude: "x\0" }, { include: "x".repeat(MAX_FILE_MASK_LENGTH + 1) }, { unknown: true }]) {
+      expect((await post(options)).status).toBe(400);
+    }
+    expect((await post({ matchCase: true, wholeWord: false, include: " *.ts ", exclude: "*.test.ts" })).status).toBe(200);
+    expect((await post({ regex: true })).status).toBe(200);
+    expect((await post({ regex: false })).status).toBe(200);
   } finally {
     child.kill();
     await new Promise<void>((resolve) => child.once("close", () => resolve()));

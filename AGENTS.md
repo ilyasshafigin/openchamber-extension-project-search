@@ -12,7 +12,7 @@ These instructions apply to the entire Project Search repository.
 
 - Use Bun. From this directory, install locked dependencies with `bun install --frozen-lockfile`.
 - The package scripts provide `bun run check`, `bun test`, `bun run build`, and `bun run guest-check`.
-- When source changes affect the extension bundles, run the build and commit the corresponding generated `panel/main.js` and `service/main.js`; OpenChamber loads those files rather than compiling TypeScript at installation time.
+- When source changes affect the extension bundles, run the build. OpenChamber loads the generated `panel/main.js` and `service/main.js` rather than compiling TypeScript at installation time.
 - Running the full test suite requires Bun, `rg`, and `ast-index` available in `PATH`, plus a POSIX host. Tests use real `rg` and `ast-index`; provider stubs use `/bin/sh` and `/bin/sleep`. CodeGraph is stubbed and does not need to be installed for tests.
 - Preserve the declared OpenChamber SDK dependency and engine compatibility unless a deliberate compatibility change is made and verified.
 

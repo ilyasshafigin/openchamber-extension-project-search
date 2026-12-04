@@ -1,13 +1,15 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { access, lstat, open, realpath, stat } from "node:fs/promises";
 import path from "node:path";
-import type { SearchHit, SearchRequest, SearchResponse, StatusResponse, SymbolProvider, ToolStatus } from "../shared/protocol";
+import type { PreviewResponse, SearchHit, SearchRequest, SearchResponse, StatusResponse, SymbolProvider, ToolStatus } from "../shared/protocol";
 
 const MAX_OUTPUT = 8 * 1024 * 1024;
 const MAX_RESULTS = 100;
 const SEARCH_TIMEOUT = 15_000;
 const INDEX_DEADLINE = 12_000;
 const PREVIEW_LIMIT = 8 * 1024 * 1024;
+const FULL_PREVIEW_LIMIT = 1024 * 1024;
+const FULL_PREVIEW_LINES = 10_000;
 const running = new Map<string, Set<ChildProcess>>();
 const indexing = new Set<string>();
 const searches = new Map<string, Set<{ cancelled: boolean }>>();
@@ -272,7 +274,9 @@ async function searchImpl(root: string, request: SearchRequest, token: { cancell
   // Explicit rg paths bypass ignore rules. Traverse from the root in Project mode
   // and apply the action filter to hits instead.
   const targetArg = request.scope === "project" || target === root ? "." : `./${relative(root, target)}`;
-  const common = ["--no-config", "--no-follow", "--no-messages", "--glob", "!.git", "--glob", "!.git/**", ...(request.scope === "all" ? ["--hidden", "--no-ignore"] : [])];
+  const base = ["--no-config", "--no-follow", "--no-messages", ...(request.scope === "all" ? ["--hidden", "--no-ignore"] : [])];
+  const guards = ["--glob", "!.git", "--glob", "!.git/**"];
+  const common = [...base, ...guards];
   if (request.group === "symbols") {
     const engine = request.symbolEngine ?? "auto";
     if (token.cancelled) return { state: "error", results: [], symbolProvider: engine === "auto" ? "codegraph" : engine, message: "Search cancelled" };
@@ -311,12 +315,52 @@ async function searchImpl(root: string, request: SearchRequest, token: { cancell
       return { state: "error", results: [], symbolProvider, message: "Invalid index response" };
     }
   }
+  const options = request.group === "text" ? request.textOptions : undefined;
+  const include = options?.include?.trim();
+  const exclude = options?.exclude?.trim();
+  const masks = [...(include ? ["--glob", include] : []), ...(exclude ? ["--glob", `!${exclude}`] : [])];
+  // An explicitly named file bypasses rg's globs. Check eligibility by walking
+  // its parent first, then search the exact file so siblings cannot fill the cap.
+  let fileListingLimited = false;
+  const maskedFile = request.group === "text" && request.scope === "all" && request.filter?.kind === "file" && masks.length > 0;
+  if (maskedFile) {
+    const parent = path.dirname(target) === root ? "." : `./${relative(root, path.dirname(target))}`;
+    const listing = await command("rg", ["--files", "--null", ...base, ...masks, ...guards, "--", parent], root, request.id);
+    if (token.cancelled) return { state: "error", results: [], message: "Search cancelled" };
+    if (listing.missing) return { state: "missing", results: [], message: "rg is not installed" };
+    if (!listing.limited && listing.code !== 0 && listing.code !== 1) {
+      return { state: "error", results: [], message: /error parsing glob/i.test(listing.stderr) ? `Invalid file mask: ${listing.stderr.trim()}` : "Could not list files" };
+    }
+    fileListingLimited = listing.limited;
+    if (!listing.output.split("\0").slice(0, -1).some((entry) => path.resolve(root, entry) === target)) {
+      return { state: "ready", results: [], truncated: listing.limited };
+    }
+  }
   const args = request.group === "files"
     ? ["--files", "--null", ...common, "--", targetArg]
-    : ["--json", "--fixed-strings", "--ignore-case", ...common, "-e", request.query, "--", targetArg];
-  const result = await command("rg", args, root, request.id);
+    : ["--json", ...(options?.regex ? [] : ["--fixed-strings"]), options?.matchCase ? "--case-sensitive" : "--ignore-case",
+      ...(options?.wholeWord ? ["--word-regexp"] : []), ...base, ...(maskedFile ? [] : masks), ...guards, "-e", request.query, "--", targetArg];
+  // Positive globs override ignored and hidden paths in rg. Intersect with a
+  // separate unmasked Project walk before applying the result cap.
+  const [result, listing] = await Promise.all([
+    command("rg", args, root, request.id),
+    request.group === "text" && request.scope === "project" && include
+      ? command("rg", ["--files", "--null", ...common, "--", "."], root, request.id)
+      : Promise.resolve(undefined),
+  ]);
+  if (token.cancelled) return { state: "error", results: [], message: "Search cancelled" };
   if (result.missing) return { state: "missing", results: [], message: "rg is not installed" };
-  if (result.code !== 0 && result.code !== 1 && !result.limited) return { state: "error", results: [], message: "Search failed" };
+  if (result.code !== 0 && result.code !== 1 && !result.limited) {
+    const detail = result.stderr.trim();
+    const message = /error parsing glob/i.test(detail) ? `Invalid file mask: ${detail}`
+      : options?.regex && /^rg: (?:regex (?:parse )?error:|the literal .+ is not allowed in a regex)/m.test(detail)
+        ? `Invalid regular expression: ${detail}` : "Search failed";
+    return { state: "error", results: [], message };
+  }
+  if (listing && (listing.missing || (!listing.limited && listing.code !== 0 && listing.code !== 1))) {
+    return { state: "error", results: [], message: "Could not list project files" };
+  }
+  const allowed = listing ? new Set(listing.output.split("\0").slice(0, -1).map((entry) => path.resolve(root, entry))) : undefined;
   const results: SearchHit[] = [];
   if (request.group === "files") {
     const candidates = result.output.split("\0").filter(Boolean).flatMap((entry) => {
@@ -342,18 +386,19 @@ async function searchImpl(root: string, request: SearchRequest, token: { cancell
         if (item.type !== "match") continue;
         const absolute = await safePath(root, decode(item.data.path), "file");
         if (!inside(target, absolute)) continue;
+        if (allowed && !allowed.has(absolute)) continue;
         const file = relative(root, absolute);
         results.push({ path: file, line: item.data.line_number, ...textSnippet(item.data.lines, item.data.submatches ?? []) });
         if (results.length > MAX_RESULTS) break;
       } catch { /* Ignore incomplete JSON and inaccessible files. */ }
     }
   }
-  return { state: "ready", results: results.slice(0, MAX_RESULTS), truncated: result.limited || results.length > MAX_RESULTS };
+  return { state: "ready", results: results.slice(0, MAX_RESULTS), truncated: result.limited || fileListingLimited || !!listing?.limited || results.length > MAX_RESULTS };
 }
 
 export class PreviewError extends Error {}
 
-export async function preview(root: string, value: string, line?: number): Promise<{ startLine: number; lines: string[] }> {
+export async function preview(root: string, value: string, line?: number): Promise<PreviewResponse> {
   const file = await safePath(root, value, "file");
   const handle = await open(file, "r");
   try {
@@ -364,23 +409,39 @@ export async function preview(root: string, value: string, line?: number): Promi
       if (!read.bytesRead) break;
       bytesRead += read.bytesRead;
     }
-    const truncated = bytesRead > PREVIEW_LIMIT;
+    const scanTruncated = bytesRead > PREVIEW_LIMIT;
     const data = buffer.subarray(0, Math.min(bytesRead, PREVIEW_LIMIT));
     if (data.includes(0)) throw new PreviewError("Cannot preview a binary file.");
     let text: string;
     try {
-      text = new TextDecoder("utf-8", { fatal: true }).decode(data, { stream: truncated });
+      text = new TextDecoder("utf-8", { fatal: true }).decode(data, { stream: scanTruncated });
     } catch {
       throw new PreviewError("Cannot preview a file that is not UTF-8 text.");
     }
-    const lines = text.split(/\r?\n/);
-    if (truncated) lines.pop();
     const requestedLine = Number.isSafeInteger(line) && line! > 0 ? line! : 1;
-    if (requestedLine > lines.length) {
-      throw new PreviewError(truncated ? "The requested line is beyond the 8 MiB preview limit." : "The requested line does not exist.");
-    }
     const startLine = Math.max(1, requestedLine - 10);
-    return { startLine, lines: lines.slice(startLine - 1, startLine + 19).map((item) => item.slice(0, 2000)) };
+    const fragment: string[] = [];
+    let count = 0;
+    let offset = 0;
+    // Count lines without allocating an array for every line in a large file.
+    while (true) {
+      const end = text.indexOf("\n", offset);
+      if (end < 0 && scanTruncated) break;
+      count++;
+      if (count >= startLine && count <= startLine + 19) {
+        const lineEnd = end < 0 ? text.length : end > offset && text[end - 1] === "\r" ? end - 1 : end;
+        fragment.push(text.slice(offset, Math.min(lineEnd, offset + 2000)));
+      }
+      if (end < 0) break;
+      offset = end + 1;
+    }
+    if (requestedLine > count) {
+      throw new PreviewError(scanTruncated ? "The requested line is beyond the 8 MiB preview limit." : "The requested line does not exist.");
+    }
+    if (bytesRead <= FULL_PREVIEW_LIMIT && count <= FULL_PREVIEW_LINES) {
+      return { startLine: 1, lines: text.split(/\r?\n/), truncated: false };
+    }
+    return { startLine, lines: fragment, truncated: true };
   } finally {
     await handle.close();
   }

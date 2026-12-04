@@ -1,7 +1,21 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import { cancel, directory, index, preview, PreviewError, search, status } from "./search";
-import type { SearchRequest } from "../shared/protocol";
+import { MAX_FILE_MASK_LENGTH, type SearchRequest } from "../shared/protocol";
+
+function validTextOptions(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const options = value as Record<string, unknown>;
+  return Object.keys(options).every((key) => {
+    const item = options[key];
+    if (key === "matchCase" || key === "wholeWord" || key === "regex") return typeof item === "boolean";
+    if (key === "include" || key === "exclude") {
+      return typeof item === "string" && item.length <= MAX_FILE_MASK_LENGTH &&
+        !/[\r\n\0]/.test(item) && !item.trim().startsWith("!");
+    }
+    return false;
+  });
+}
 
 const token = process.env.OPENCHAMBER_SERVICE_TOKEN;
 const portText = process.env.OPENCHAMBER_SERVICE_PORT;
@@ -63,6 +77,7 @@ createServer(async (req, res) => {
       if (typeof input.id !== "string" || !input.id || input.id.length > 256 ||
         typeof input.query !== "string" || !["project", "all"].includes(input.scope as string) ||
         !["files", "symbols", "text"].includes(input.group as string) ||
+        (input.textOptions !== undefined && !validTextOptions(input.textOptions)) ||
         (input.symbolEngine !== undefined && !["auto", "codegraph", "ast-index"].includes(input.symbolEngine as string)) ||
         (filter !== undefined && (!filter || typeof filter.path !== "string" || !["file", "directory"].includes(filter.kind as string)))) {
         throw new Error("Invalid request");

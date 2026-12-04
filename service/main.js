@@ -11,6 +11,8 @@ var MAX_RESULTS = 100;
 var SEARCH_TIMEOUT = 15000;
 var INDEX_DEADLINE = 12000;
 var PREVIEW_LIMIT = 8 * 1024 * 1024;
+var FULL_PREVIEW_LIMIT = 1024 * 1024;
+var FULL_PREVIEW_LINES = 1e4;
 var running = new Map;
 var indexing = new Set;
 var searches = new Map;
@@ -277,7 +279,9 @@ async function searchImpl(root, request, token) {
     return { state: "error", results: [], message: "Invalid query" };
   const target = request.filter ? await safePath(root, request.filter.path, request.filter.kind) : root;
   const targetArg = request.scope === "project" || target === root ? "." : `./${relative(root, target)}`;
-  const common = ["--no-config", "--no-follow", "--no-messages", "--glob", "!.git", "--glob", "!.git/**", ...request.scope === "all" ? ["--hidden", "--no-ignore"] : []];
+  const base = ["--no-config", "--no-follow", "--no-messages", ...request.scope === "all" ? ["--hidden", "--no-ignore"] : []];
+  const guards = ["--glob", "!.git", "--glob", "!.git/**"];
+  const common = [...base, ...guards];
   if (request.group === "symbols") {
     const engine = request.symbolEngine ?? "auto";
     if (token.cancelled)
@@ -322,12 +326,57 @@ async function searchImpl(root, request, token) {
       return { state: "error", results: [], symbolProvider, message: "Invalid index response" };
     }
   }
-  const args = request.group === "files" ? ["--files", "--null", ...common, "--", targetArg] : ["--json", "--fixed-strings", "--ignore-case", ...common, "-e", request.query, "--", targetArg];
-  const result = await command("rg", args, root, request.id);
+  const options = request.group === "text" ? request.textOptions : undefined;
+  const include = options?.include?.trim();
+  const exclude = options?.exclude?.trim();
+  const masks = [...include ? ["--glob", include] : [], ...exclude ? ["--glob", `!${exclude}`] : []];
+  let fileListingLimited = false;
+  const maskedFile = request.group === "text" && request.scope === "all" && request.filter?.kind === "file" && masks.length > 0;
+  if (maskedFile) {
+    const parent = path.dirname(target) === root ? "." : `./${relative(root, path.dirname(target))}`;
+    const listing2 = await command("rg", ["--files", "--null", ...base, ...masks, ...guards, "--", parent], root, request.id);
+    if (token.cancelled)
+      return { state: "error", results: [], message: "Search cancelled" };
+    if (listing2.missing)
+      return { state: "missing", results: [], message: "rg is not installed" };
+    if (!listing2.limited && listing2.code !== 0 && listing2.code !== 1) {
+      return { state: "error", results: [], message: /error parsing glob/i.test(listing2.stderr) ? `Invalid file mask: ${listing2.stderr.trim()}` : "Could not list files" };
+    }
+    fileListingLimited = listing2.limited;
+    if (!listing2.output.split("\x00").slice(0, -1).some((entry) => path.resolve(root, entry) === target)) {
+      return { state: "ready", results: [], truncated: listing2.limited };
+    }
+  }
+  const args = request.group === "files" ? ["--files", "--null", ...common, "--", targetArg] : [
+    "--json",
+    ...options?.regex ? [] : ["--fixed-strings"],
+    options?.matchCase ? "--case-sensitive" : "--ignore-case",
+    ...options?.wholeWord ? ["--word-regexp"] : [],
+    ...base,
+    ...maskedFile ? [] : masks,
+    ...guards,
+    "-e",
+    request.query,
+    "--",
+    targetArg
+  ];
+  const [result, listing] = await Promise.all([
+    command("rg", args, root, request.id),
+    request.group === "text" && request.scope === "project" && include ? command("rg", ["--files", "--null", ...common, "--", "."], root, request.id) : Promise.resolve(undefined)
+  ]);
+  if (token.cancelled)
+    return { state: "error", results: [], message: "Search cancelled" };
   if (result.missing)
     return { state: "missing", results: [], message: "rg is not installed" };
-  if (result.code !== 0 && result.code !== 1 && !result.limited)
-    return { state: "error", results: [], message: "Search failed" };
+  if (result.code !== 0 && result.code !== 1 && !result.limited) {
+    const detail = result.stderr.trim();
+    const message = /error parsing glob/i.test(detail) ? `Invalid file mask: ${detail}` : options?.regex && /^rg: (?:regex (?:parse )?error:|the literal .+ is not allowed in a regex)/m.test(detail) ? `Invalid regular expression: ${detail}` : "Search failed";
+    return { state: "error", results: [], message };
+  }
+  if (listing && (listing.missing || !listing.limited && listing.code !== 0 && listing.code !== 1)) {
+    return { state: "error", results: [], message: "Could not list project files" };
+  }
+  const allowed = listing ? new Set(listing.output.split("\x00").slice(0, -1).map((entry) => path.resolve(root, entry))) : undefined;
   const results = [];
   if (request.group === "files") {
     const candidates = result.output.split("\x00").filter(Boolean).flatMap((entry) => {
@@ -359,6 +408,8 @@ async function searchImpl(root, request, token) {
         const absolute = await safePath(root, decode(item.data.path), "file");
         if (!inside(target, absolute))
           continue;
+        if (allowed && !allowed.has(absolute))
+          continue;
         const file = relative(root, absolute);
         results.push({ path: file, line: item.data.line_number, ...textSnippet(item.data.lines, item.data.submatches ?? []) });
         if (results.length > MAX_RESULTS)
@@ -366,7 +417,7 @@ async function searchImpl(root, request, token) {
       } catch {}
     }
   }
-  return { state: "ready", results: results.slice(0, MAX_RESULTS), truncated: result.limited || results.length > MAX_RESULTS };
+  return { state: "ready", results: results.slice(0, MAX_RESULTS), truncated: result.limited || fileListingLimited || !!listing?.limited || results.length > MAX_RESULTS };
 }
 
 class PreviewError extends Error {
@@ -383,31 +434,65 @@ async function preview(root, value, line) {
         break;
       bytesRead += read.bytesRead;
     }
-    const truncated = bytesRead > PREVIEW_LIMIT;
+    const scanTruncated = bytesRead > PREVIEW_LIMIT;
     const data = buffer.subarray(0, Math.min(bytesRead, PREVIEW_LIMIT));
     if (data.includes(0))
       throw new PreviewError("Cannot preview a binary file.");
     let text;
     try {
-      text = new TextDecoder("utf-8", { fatal: true }).decode(data, { stream: truncated });
+      text = new TextDecoder("utf-8", { fatal: true }).decode(data, { stream: scanTruncated });
     } catch {
       throw new PreviewError("Cannot preview a file that is not UTF-8 text.");
     }
-    const lines = text.split(/\r?\n/);
-    if (truncated)
-      lines.pop();
     const requestedLine = Number.isSafeInteger(line) && line > 0 ? line : 1;
-    if (requestedLine > lines.length) {
-      throw new PreviewError(truncated ? "The requested line is beyond the 8 MiB preview limit." : "The requested line does not exist.");
-    }
     const startLine = Math.max(1, requestedLine - 10);
-    return { startLine, lines: lines.slice(startLine - 1, startLine + 19).map((item) => item.slice(0, 2000)) };
+    const fragment = [];
+    let count = 0;
+    let offset = 0;
+    while (true) {
+      const end = text.indexOf(`
+`, offset);
+      if (end < 0 && scanTruncated)
+        break;
+      count++;
+      if (count >= startLine && count <= startLine + 19) {
+        const lineEnd = end < 0 ? text.length : end > offset && text[end - 1] === "\r" ? end - 1 : end;
+        fragment.push(text.slice(offset, Math.min(lineEnd, offset + 2000)));
+      }
+      if (end < 0)
+        break;
+      offset = end + 1;
+    }
+    if (requestedLine > count) {
+      throw new PreviewError(scanTruncated ? "The requested line is beyond the 8 MiB preview limit." : "The requested line does not exist.");
+    }
+    if (bytesRead <= FULL_PREVIEW_LIMIT && count <= FULL_PREVIEW_LINES) {
+      return { startLine: 1, lines: text.split(/\r?\n/), truncated: false };
+    }
+    return { startLine, lines: fragment, truncated: true };
   } finally {
     await handle.close();
   }
 }
 
+// shared/protocol.ts
+var MAX_FILE_MASK_LENGTH = 256;
+
 // service/main.ts
+function validTextOptions(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    return false;
+  const options = value;
+  return Object.keys(options).every((key) => {
+    const item = options[key];
+    if (key === "matchCase" || key === "wholeWord" || key === "regex")
+      return typeof item === "boolean";
+    if (key === "include" || key === "exclude") {
+      return typeof item === "string" && item.length <= MAX_FILE_MASK_LENGTH && !/[\r\n\0]/.test(item) && !item.trim().startsWith("!");
+    }
+    return false;
+  });
+}
 var token = process.env.OPENCHAMBER_SERVICE_TOKEN;
 var portText = process.env.OPENCHAMBER_SERVICE_PORT;
 var port = Number(portText);
@@ -468,7 +553,7 @@ createServer(async (req, res) => {
       send(res, 200, await preview(root, input.path, typeof input.line === "number" ? input.line : undefined));
     } else if (req.url === "/search") {
       const filter = input.filter;
-      if (typeof input.id !== "string" || !input.id || input.id.length > 256 || typeof input.query !== "string" || !["project", "all"].includes(input.scope) || !["files", "symbols", "text"].includes(input.group) || input.symbolEngine !== undefined && !["auto", "codegraph", "ast-index"].includes(input.symbolEngine) || filter !== undefined && (!filter || typeof filter.path !== "string" || !["file", "directory"].includes(filter.kind))) {
+      if (typeof input.id !== "string" || !input.id || input.id.length > 256 || typeof input.query !== "string" || !["project", "all"].includes(input.scope) || !["files", "symbols", "text"].includes(input.group) || input.textOptions !== undefined && !validTextOptions(input.textOptions) || input.symbolEngine !== undefined && !["auto", "codegraph", "ast-index"].includes(input.symbolEngine) || filter !== undefined && (!filter || typeof filter.path !== "string" || !["file", "directory"].includes(filter.kind))) {
         throw new Error("Invalid request");
       }
       send(res, 200, await search(root, input));

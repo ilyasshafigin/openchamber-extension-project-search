@@ -8,6 +8,16 @@ export type PathFilter = {
   kind: 'file' | 'directory';
 };
 
+export const MAX_FILE_MASK_LENGTH = 256;
+
+export type TextSearchOptions = {
+  matchCase?: boolean;
+  wholeWord?: boolean;
+  regex?: boolean;
+  include?: string;
+  exclude?: string;
+};
+
 export type SearchRequest = {
   id: string;
   directory: string;
@@ -16,6 +26,7 @@ export type SearchRequest = {
   filter?: PathFilter;
   group: SearchGroup;
   symbolEngine?: SymbolEngine;
+  textOptions?: TextSearchOptions;
 };
 
 export type ToolStatus = {
@@ -51,6 +62,7 @@ export type SearchResponse = ToolStatus & {
 export type PreviewResponse = {
   startLine: number;
   lines: string[];
+  truncated: boolean;
 };
 
 export type ErrorResponse = { message: string };

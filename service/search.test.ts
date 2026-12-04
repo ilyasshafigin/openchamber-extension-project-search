@@ -74,6 +74,78 @@ test("text search respects scopes, literal input, filters and UTF-8 columns", as
   expect((await search(root, request("text", "-not-a-flag"))).state).toBe("ready");
 });
 
+test("text options control literal case and whole-word matching", async () => {
+  await writeFile(path.join(root, "options.txt"), "A.b a.b xa.by Axb\n");
+  const req = request("text", "a.b", "project", { path: "options.txt", kind: "file" });
+  const ranges = async (textOptions: SearchRequest["textOptions"]) =>
+    (await search(root, { ...req, textOptions })).results[0]?.matchRanges;
+  expect(await ranges({})).toEqual([{ start: 0, end: 3 }, { start: 4, end: 7 }, { start: 9, end: 12 }]);
+  expect(await ranges({ matchCase: true })).toEqual([{ start: 4, end: 7 }, { start: 9, end: 12 }]);
+  expect(await ranges({ wholeWord: true })).toEqual([{ start: 0, end: 3 }, { start: 4, end: 7 }]);
+  expect(await ranges({ matchCase: true, wholeWord: true })).toEqual([{ start: 4, end: 7 }]);
+});
+
+test("regex text search composes case and whole-word options and highlights matches", async () => {
+  await writeFile(path.join(root, "regex-options.txt"), "😀 A.b a.b xa.by Axb axb\n");
+  const req = request("text", "a.b", "project", { path: "regex-options.txt", kind: "file" });
+  const matches = async (textOptions?: SearchRequest["textOptions"]) => {
+    const hit = (await search(root, { ...req, textOptions })).results[0]!;
+    return hit.matchRanges!.map(({ start, end }) => hit.snippet!.slice(start, end));
+  };
+  expect(await matches()).toEqual(["A.b", "a.b", "a.b"]);
+  expect(await matches({ regex: false })).toEqual(["A.b", "a.b", "a.b"]);
+  expect(await matches({ regex: true })).toEqual(["A.b", "a.b", "a.b", "Axb", "axb"]);
+  expect(await matches({ regex: true, matchCase: true })).toEqual(["a.b", "a.b", "axb"]);
+  expect(await matches({ regex: true, wholeWord: true })).toEqual(["A.b", "a.b", "Axb", "axb"]);
+  expect(await matches({ regex: true, matchCase: true, wholeWord: true })).toEqual(["a.b", "axb"]);
+});
+
+test("regex errors, masks and no matches are distinguished", async () => {
+  await writeFile(path.join(root, "regex-mask.txt"), "item42\n");
+  const req = request("text", "item[0-9]+");
+  const masked = await search(root, { ...req, textOptions: { regex: true, include: "regex-mask.txt" } });
+  expect(masked.results.map((hit) => hit.path)).toEqual(["regex-mask.txt"]);
+  expect((await search(root, { ...req, textOptions: { regex: true, exclude: "regex-mask.txt" } })).results).toEqual([]);
+  expect((await search(root, { ...req, textOptions: { regex: true, include: "*.kt" } })).results).toEqual([]);
+  const invalid = await search(root, { ...req, query: "[", textOptions: { regex: true } });
+  expect(invalid.state).toBe("error");
+  expect(invalid.message).toContain("Invalid regular expression");
+  expect(invalid.message).toContain("unclosed character class");
+  const newline = await search(root, { ...req, query: "\\n", textOptions: { regex: true } });
+  expect(newline.message).toContain("Invalid regular expression");
+  const invalidMask = await search(root, { ...req, textOptions: { regex: true, include: "[" } });
+  expect(invalidMask.message).toContain("Invalid file mask");
+  expect(invalidMask.message).not.toContain("Invalid regular expression");
+  const noMatches = await search(root, { ...req, query: "no-match-[0-9]+", textOptions: { regex: true } });
+  expect(noMatches.state).toBe("ready");
+  expect(noMatches.results).toEqual([]);
+});
+
+test("text masks compose with scopes, path filters, braces and git protection", async () => {
+  await mkdir(path.join(root, "masks"));
+  await writeFile(path.join(root, "masks", "one.kt"), "maskneedle\n");
+  await writeFile(path.join(root, "masks", "two.kts"), "maskneedle\n");
+  await writeFile(path.join(root, "masks", "three.txt"), "maskneedle\n");
+  await writeFile(path.join(root, "masks", ".hidden.kt"), "maskneedle\n");
+  await writeFile(path.join(root, "ignored", "ignored.kt"), "maskneedle\n");
+  await writeFile(path.join(root, ".git", "secret.kt"), "maskneedle\n");
+  const req = request("text", "maskneedle");
+  const paths = async (overrides: Partial<SearchRequest>) =>
+    (await search(root, { ...req, ...overrides })).results.map((hit) => hit.path).sort();
+  expect(await paths({ textOptions: { include: "  *.{kt,kts}  " } })).toEqual(["masks/one.kt", "masks/two.kts"]);
+  expect(await paths({ scope: "all", textOptions: { include: "*.{kt,kts}", exclude: "two.kts" } })).toEqual(["ignored/ignored.kt", "masks/.hidden.kt", "masks/one.kt"]);
+  expect(await paths({ textOptions: { exclude: "*.kt" } })).toEqual(["masks/three.txt", "masks/two.kts"]);
+  expect(await paths({ scope: "all", filter: { path: "masks", kind: "directory" }, textOptions: { include: "masks/*.kt" } })).toEqual(["masks/.hidden.kt", "masks/one.kt"]);
+  expect(await paths({ scope: "all", filter: { path: "masks/one.kt", kind: "file" }, textOptions: { include: "*.txt" } })).toEqual([]);
+  expect(await paths({ scope: "all", filter: { path: "masks/one.kt", kind: "file" }, textOptions: { include: "masks/*.kt", exclude: "one.kt" } })).toEqual([]);
+  expect(await paths({ scope: "all", filter: { path: "masks/one.kt", kind: "file" }, textOptions: { include: "masks/*.kt" } })).toEqual(["masks/one.kt"]);
+  const invalid = await search(root, { ...req, textOptions: { include: "[" } });
+  expect(invalid.state).toBe("error");
+  expect(invalid.message).toContain("Invalid file mask");
+  const files = await search(root, { ...request("files", "one.kt"), textOptions: { include: "*.txt" } });
+  expect(files.results.map((hit) => hit.path)).toEqual(["masks/one.kt"]);
+});
+
 test("text search highlights literal case-insensitive matches with Unicode and CRLF", async () => {
   await writeFile(path.join(root, "highlights.txt"), "😀 ё A.b then a.B and Axb\r\n");
   const result = await search(root, request("text", "a.b", "project", { path: "highlights.txt", kind: "file" }));
@@ -126,8 +198,36 @@ test("preview and filters reject traversal, symlinks, git and binary files", asy
   await expect(search(root, request("files", "x", "all", { path: "../outside", kind: "file" }))).rejects.toThrow();
   await writeFile(path.join(root, "binary"), Buffer.from([0, 1, 2]));
   await expect(preview(root, "binary")).rejects.toThrow();
+  await writeFile(path.join(root, "invalid-utf8"), Buffer.from([0xff]));
+  await expect(preview(root, "invalid-utf8")).rejects.toThrow("not UTF-8");
   expect((await preview(root, "nested/needle.txt")).lines[0]).toBe("Привет needle");
   await expect(directory(path.join(root, ".git"))).rejects.toThrow();
+});
+
+test("preview returns full UTF-8 content from line one without clipping long lines", async () => {
+  const longLine = "😀ёж".repeat(1200);
+  await writeFile(path.join(root, "full-preview.txt"), `first\r\n${longLine}\r\nlast\n`);
+  const expected = { startLine: 1, lines: ["first", longLine, "last", ""], truncated: false };
+  expect(await preview(root, "full-preview.txt", 3)).toEqual(expected);
+  expect(await preview(root, "full-preview.txt")).toEqual(expected);
+  await expect(preview(root, "full-preview.txt", 5)).rejects.toThrow("does not exist");
+});
+
+test("preview uses a bounded fragment only above the byte or line caps", async () => {
+  const exactBytes = "x".repeat(1024 * 1024);
+  await writeFile(path.join(root, "byte-cap.txt"), exactBytes);
+  expect(await preview(root, "byte-cap.txt")).toEqual({ startLine: 1, lines: [exactBytes], truncated: false });
+  await writeFile(path.join(root, "byte-cap.txt"), exactBytes + "x");
+  expect(await preview(root, "byte-cap.txt")).toEqual({ startLine: 1, lines: ["x".repeat(2000)], truncated: true });
+
+  await writeFile(path.join(root, "line-cap.txt"), "a\n".repeat(9_999));
+  const full = await preview(root, "line-cap.txt", 9_999);
+  expect(full.truncated).toBe(false);
+  expect(full.lines).toHaveLength(10_000);
+  await writeFile(path.join(root, "line-cap.txt"), "a\n".repeat(10_000));
+  expect(await preview(root, "line-cap.txt", 9_999)).toEqual({
+    startLine: 9_989, lines: [...Array(12).fill("a"), ""], truncated: true,
+  });
 });
 
 test("preview finds late lines and reports the bounded scan without splitting UTF-8", async () => {
@@ -135,6 +235,7 @@ test("preview finds late lines and reports the bounded scan without splitting UT
   const tail = "a".repeat(8 * 1024 * 1024 - Buffer.byteLength(early) - 1) + "ё";
   await writeFile(path.join(root, "large.txt"), early + tail);
   const result = await preview(root, "large.txt", 55_000);
+  expect(result.truncated).toBe(true);
   expect(result.startLine).toBe(54_990);
   expect(result.lines[10]).toBe("line");
   await expect(preview(root, "large.txt", 60_001)).rejects.toThrow("8 MiB preview limit");

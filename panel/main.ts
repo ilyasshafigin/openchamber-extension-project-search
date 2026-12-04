@@ -1,6 +1,7 @@
 import { connectHost, type GuestItem } from '@openchamber/sdk';
 import { applyHostReady, GUEST_UI_LOOK_CSS, mountSearchField } from '@openchamber/sdk/ui';
 import type { SearchRequest, SearchResponse, SearchHit, StatusResponse, ToolStatus, PreviewResponse, SymbolEngine, SymbolProvider } from '../shared/protocol';
+import { MAX_FILE_MASK_LENGTH } from '../shared/protocol';
 
 const root = document.getElementById('app');
 if (!root) throw new Error('Panel container not found');
@@ -13,30 +14,42 @@ type Group = SearchRequest['group'];
 type Scope = SearchRequest['scope'];
 type Filter = NonNullable<SearchRequest['filter']>;
 type Saved = { query: string; scope: Scope };
-type Mode = 'navigation' | 'text';
+type Masks = { include: string; exclude: string };
 const labels: Record<Group, string> = { files: 'Files', symbols: 'Symbols', text: 'Text' };
 const saved = new Map<string, Saved>();
 let directory: string | null = null;
 let query = '';
-let mode: Mode = 'navigation';
+let activeGroup: Group = 'files';
 let symbolEngine: SymbolEngine = 'auto';
 let scope: Scope = 'project';
 let filter: Filter | undefined;
+let matchCase = false;
+let wholeWord = false;
+let regex = false;
+let masks: Masks = { include: '', exclude: '' };
+const maskHistory = new Map<string, Masks[]>();
+const maskStorageKey = 'project-search.mask-history.v1';
+let maskStorageLoaded = false;
+let maskStoragePromise: Promise<void> | null = null;
+let maskStorageDirty = false;
+let maskStorageWrites = Promise.resolve();
 let deviceStorage = false;
 let sessionId: string | null = null;
 let status: StatusResponse | null = null;
 let statusError = '';
+let indexError = '';
 let indexing = false;
 let version = 0;
 let contextVersion = 0;
 let directoryVersion = 0;
 let statusVersion = 0;
 let previewVersion = 0;
-let activeIds: string[] = [];
+let activeId: string | null = null;
 let timer: ReturnType<typeof setTimeout> | undefined;
-let data: Partial<Record<Group, SearchResponse | 'loading'>> = {};
+let data: SearchResponse | 'loading' | null = null;
 let selected: SearchHit | null = null;
 let preview: PreviewResponse | 'loading' | { error: string } | null = null;
+let renderedPreview: PreviewResponse | null = null;
 let copyMessage = '';
 let addingToChat = false;
 let readyItemFingerprint = '';
@@ -98,28 +111,81 @@ function loadStorage(): Promise<void> {
   }).catch(() => {}).finally(() => { storageLoaded = true; storagePromise = null; flushStorage(); });
   return storagePromise;
 }
+function sameMasks(a: Masks, b: Masks) { return a.include === b.include && a.exclude === b.exclude; }
+function maskValues(history: Masks[], field: keyof Masks): string[] {
+  return [...new Set(history.map((item) => item[field]).filter(Boolean))].slice(0, 10);
+}
+function flushMaskHistory() {
+  if (!deviceStorage || !maskStorageLoaded || !maskStorageDirty) return;
+  maskStorageDirty = false;
+  const entries = Array.from(maskHistory, ([directory, history]) => ({ directory, history }));
+  maskStorageWrites = maskStorageWrites.then(() => host.storage.set(maskStorageKey, entries, { scope: 'device' })).catch(() => {});
+}
+function rememberMasks(target: string, value: Masks) {
+  if (!value.include && !value.exclude) return;
+  const history = maskHistory.get(target) ?? [];
+  const values = (field: keyof Masks) => {
+    const previous = maskValues(history, field);
+    return value[field] ? [value[field], ...previous.filter((item) => item !== value[field])].slice(0, 10) : previous;
+  };
+  const include = values('include'); const exclude = values('exclude');
+  if (JSON.stringify(include) === JSON.stringify(maskValues(history, 'include')) && JSON.stringify(exclude) === JSON.stringify(maskValues(history, 'exclude'))) return;
+  const next = Array.from({ length: Math.max(include.length, exclude.length) }, (_, index) => ({ include: include[index] ?? '', exclude: exclude[index] ?? '' }));
+  maskHistory.delete(target);
+  maskHistory.set(target, next);
+  while (maskHistory.size > 20) maskHistory.delete(maskHistory.keys().next().value!);
+  maskStorageDirty = true; flushMaskHistory();
+  if (directory === target) renderMaskHistory();
+}
+function loadMaskHistory(): Promise<void> {
+  if (!deviceStorage || maskStorageLoaded) return Promise.resolve();
+  if (maskStoragePromise) return maskStoragePromise;
+  maskStoragePromise = host.storage.get(maskStorageKey, { scope: 'device' }).then((value) => {
+    if (!Array.isArray(value)) return;
+    const recentDirectories = new Set(maskHistory.keys());
+    for (const entry of value.slice(-20)) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry) || typeof entry.directory !== 'string' || !Array.isArray(entry.history)) continue;
+      const current = maskHistory.get(entry.directory) ?? [];
+      for (const item of entry.history.slice(0, 10)) {
+        if (!item || typeof item !== 'object' || Array.isArray(item) || typeof item.include !== 'string' || typeof item.exclude !== 'string') continue;
+        const pair = { include: item.include.trim(), exclude: item.exclude.trim() };
+        if ((!pair.include && !pair.exclude) || pair.include.startsWith('!') || pair.exclude.startsWith('!') || pair.include.length > MAX_FILE_MASK_LENGTH || pair.exclude.length > MAX_FILE_MASK_LENGTH || current.some((existing) => sameMasks(existing, pair))) continue;
+        current.push(pair);
+      }
+      if (current.length) maskHistory.set(entry.directory, current.slice(0, 10));
+    }
+    while (maskHistory.size > 20) {
+      const oldest = Array.from(maskHistory.keys()).find((key) => !recentDirectories.has(key)) ?? maskHistory.keys().next().value!;
+      maskHistory.delete(oldest);
+    }
+  }).catch(() => {}).finally(() => {
+    maskStorageLoaded = true; maskStoragePromise = null; flushMaskHistory(); renderMaskHistory();
+  });
+  return maskStoragePromise;
+}
 function invalidate() {
   version++; previewVersion++; clearTimeout(timer);
-  for (const id of activeIds) void request('/cancel', { id }).catch(() => {});
-  activeIds = []; data = {}; selected = null; preview = null; copyMessage = ''; addingToChat = false;
+  if (activeId) void request('/cancel', { id: activeId }).catch(() => {});
+  activeId = null; data = null; selected = null; preview = null; copyMessage = ''; addingToChat = false;
 }
 function schedule(immediate = false) {
-  invalidate(); renderResults();
+  invalidate(); const valid = activeGroup !== 'text' || validateMasks(); renderResults();
+  if (!valid) return;
   if (!directory || !query.trim()) return;
   const current = version;
   timer = setTimeout(() => {
     if (current !== version || !directory) return;
     const target = directory;
-    for (const group of (mode === 'text' ? ['text'] : ['files', 'symbols']) as Group[]) {
-      const id = `${Date.now().toString(36)}-${++idCounter}`;
-      activeIds.push(id); data[group] = 'loading';
-      const payload: SearchRequest = { id, directory: target, query, scope, group, ...(filter ? { filter } : {}), ...(group === 'symbols' ? { symbolEngine } : {}) };
-      void request<SearchResponse>('/search', payload).then((result) => {
-        if (current === version && target === directory) { data[group] = result; renderResults(); }
-      }).catch((error) => {
-        if (current === version && target === directory) { data[group] = { state: 'error', results: [], message: message(error) }; renderResults(); }
-      }).finally(() => { activeIds = activeIds.filter((active) => active !== id); });
-    }
+    const group = activeGroup;
+    const id = `${Date.now().toString(36)}-${++idCounter}`;
+    activeId = id; data = 'loading';
+    const appliedMasks = { ...masks };
+    const payload: SearchRequest = { id, directory: target, query, scope, group, ...(filter ? { filter } : {}), ...(group === 'symbols' ? { symbolEngine } : {}), ...(group === 'text' ? { textOptions: { matchCase, wholeWord, regex, ...(appliedMasks.include ? { include: appliedMasks.include } : {}), ...(appliedMasks.exclude ? { exclude: appliedMasks.exclude } : {}) } } : {}) };
+    void request<SearchResponse>('/search', payload).then((result) => {
+      if (current === version && target === directory) { if (group === 'text' && result.state === 'ready') rememberMasks(target, appliedMasks); data = result; renderResults(); }
+    }).catch((error) => {
+      if (current === version && target === directory) { data = { state: 'error', results: [], message: message(error) }; renderResults(); }
+    }).finally(() => { if (activeId === id) activeId = null; });
     renderResults();
   }, immediate ? 0 : 140);
 }
@@ -132,7 +198,7 @@ async function refreshStatus() {
 }
 async function updateIndex() {
   if (!directory || indexing) return;
-  const target = directory; const targetVersion = directoryVersion; indexing = true; renderResults();
+  const target = directory; const targetVersion = directoryVersion; indexing = true; indexError = ''; renderResults();
   let failure = '';
   try { const result = await request<ToolStatus>('/index', { directory: target }); if (result.state === 'error') failure = result.message || 'Index update failed.'; }
   catch (error) { failure = message(error); }
@@ -141,14 +207,17 @@ async function updateIndex() {
     if (target === directory && targetVersion === directoryVersion) {
       await refreshStatus();
       if (target !== directory || targetVersion !== directoryVersion) return;
-      if (failure) statusError = failure;
-      schedule(true);
+      indexError = failure;
+      if (activeGroup === 'symbols') schedule(true);
+      else renderResults();
     } else renderResults();
   }
 }
 function changeDirectory(next: string | null) {
   if (next === directory) return;
-  remember(); directory = next; contextVersion++; directoryVersion++; statusVersion++; invalidate(); status = null; statusError = ''; filter = undefined;
+  remember(); directory = next; contextVersion++; directoryVersion++; statusVersion++; invalidate(); status = null; statusError = ''; indexError = ''; filter = undefined;
+  matchCase = false; wholeWord = false; regex = false; masks = { include: '', exclude: '' };
+  includeInput.value = ''; excludeInput.value = ''; clearMaskError();
   const state = next ? saved.get(next) : undefined; query = state?.query ?? ''; scope = state?.scope ?? 'project'; persistable = true; protectedSelection = false;
   syncControls(); renderResults(); if (next) void refreshStatus();
   const context = contextVersion;
@@ -162,7 +231,7 @@ function acceptItem(item: GuestItem | null) {
   if (!item || (item.kind !== 'selection' && item.kind !== 'file')) return;
   if (item.directory) changeDirectory(item.directory);
   contextVersion++;
-  if (item.kind === 'selection') { query = item.text; mode = 'text'; filter = undefined; persistable = false; protectedSelection = true; }
+  if (item.kind === 'selection') { query = item.text; activeGroup = 'text'; regex = false; filter = undefined; persistable = false; protectedSelection = true; }
   else { query = ''; filter = { path: item.path, kind: item.isDirectory ? 'directory' : 'file' }; persistable = false; protectedSelection = false; }
   syncControls(); schedule(true); focusInputOnDesktop();
 }
@@ -181,36 +250,124 @@ const input = searchWrap.querySelector<HTMLInputElement>('[role="searchbox"]');
 if (!input) throw new Error('Search field input not found');
 searchWrap.addEventListener('keydown', (event) => {
   if (event.key === 'Escape' && (event.isComposing || event.keyCode === 229)) event.stopPropagation();
+  if (event.key === 'Enter' && event.target === input && !event.isComposing && event.keyCode !== 229) {
+    event.preventDefault(); event.stopPropagation(); if (query.trim()) schedule(true);
+  }
 }, true);
-const modeRow = element('div', 'mode-row'); modeRow.setAttribute('role', 'group'); modeRow.setAttribute('aria-label', 'Search mode');
-const modeButtons = new Map<Mode, HTMLButtonElement>();
-for (const [value, label] of [['navigation', 'Files & Symbols'], ['text', 'Text']] as const) {
-  const control = button(label, () => {
-    if (mode === value) return;
-    contextVersion++; mode = value; syncControls(); schedule(true); focusInputOnDesktop();
-  }, 'mode-button');
+const modeRow = element('div', 'mode-row'); modeRow.setAttribute('role', 'tablist'); modeRow.setAttribute('aria-label', 'Search type');
+const groups: Group[] = ['files', 'symbols', 'text'];
+const modeButtons = new Map<Group, HTMLButtonElement>();
+function activateGroup(value: Group) {
+  if (activeGroup === value) return;
+  contextVersion++; activeGroup = value; syncControls(); schedule(true);
+}
+for (const value of groups) {
+  const control = button(labels[value], () => activateGroup(value), 'mode-button');
+  control.id = `tab-${value}`; control.setAttribute('role', 'tab'); control.setAttribute('aria-controls', 'search-results');
+  control.addEventListener('keydown', (event) => {
+    if (event.isComposing || event.keyCode === 229) return;
+    const index = groups.indexOf(value);
+    const next = event.key === 'ArrowRight' ? groups[(index + 1) % groups.length]
+      : event.key === 'ArrowLeft' ? groups[(index + groups.length - 1) % groups.length]
+      : event.key === 'Home' ? groups[0] : event.key === 'End' ? groups[groups.length - 1] : undefined;
+    if (!next) return;
+    event.preventDefault(); activateGroup(next); modeButtons.get(next)?.focus();
+  });
   modeButtons.set(value, control); modeRow.append(control);
 }
 const scopeRow = element('div', 'scope-row');
 const scopeLabel = element('label', 'scope-label', 'Search in'); scopeLabel.setAttribute('for', 'scope');
 const select = document.createElement('select'); select.id = 'scope'; select.setAttribute('aria-label', 'Search scope');
 for (const [value, label] of [['project', 'Project'], ['all', 'All files']]) { const option = document.createElement('option'); option.value = value; option.textContent = label; select.append(option); }
-scopeRow.append(scopeLabel, select);
+const scopePicker = element('div', 'scope-picker'); scopePicker.append(scopeLabel, select); scopeRow.append(scopePicker);
 const filterArea = element('div', 'filter-area');
-form.append(searchWrap, modeRow, scopeRow, filterArea);
+const textControls = element('div', 'text-controls');
+const toggleRow = element('div', 'text-toggle-row');
+function textToggle(label: string, glyph: string, update: () => void) {
+  const control = button(glyph, () => { update(); syncControls(); schedule(true); }, 'text-toggle');
+  control.setAttribute('aria-label', label); control.title = label;
+  toggleRow.append(control); return control;
+}
+const caseToggle = textToggle('Match case', 'Aa', () => { matchCase = !matchCase; });
+const wordToggle = textToggle('Whole word', 'ab', () => { wholeWord = !wholeWord; });
+wordToggle.classList.add('whole-word');
+const regexToggle = textToggle('Use regular expression', '.*', () => { regex = !regex; });
+scopeRow.prepend(toggleRow);
+const maskBody = element('div', 'mask-body');
+const maskHelp = element('p', 'mask-help', 'One glob per field. Brace patterns such as *.{kt,kts} are supported.');
+function maskInput(label: string, placeholder: string, field: keyof Masks) {
+  const wrapper = element('div', 'mask-field');
+  const caption = document.createElement('label'); caption.textContent = label; caption.htmlFor = `mask-${field}`;
+  const row = element('div', 'mask-input-row');
+  const control = document.createElement('input'); control.type = 'text'; control.placeholder = placeholder; control.maxLength = MAX_FILE_MASK_LENGTH; control.autocomplete = 'off';
+  control.id = `mask-${field}`;
+  const history = document.createElement('select'); history.className = 'mask-history-select';
+  history.setAttribute('aria-label', `${label} mask history`); history.title = `${label} mask history`;
+  history.addEventListener('change', () => { if (history.value) { control.value = history.value; schedule(true); } history.value = ''; });
+  const clear = button('×', () => { control.value = ''; schedule(true); control.focus(); }, 'mask-clear');
+  clear.setAttribute('aria-label', `Clear ${label.toLowerCase()} mask`); clear.title = `Clear ${label.toLowerCase()} mask`;
+  control.addEventListener('input', () => schedule());
+  control.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) { event.preventDefault(); schedule(true); }
+  });
+  row.append(control, history, clear); wrapper.append(caption, row); maskBody.append(wrapper);
+  return { control, history };
+}
+maskBody.append(maskHelp);
+const includeField = maskInput('Include', '*.kt', 'include');
+const excludeField = maskInput('Exclude', '**/generated/**', 'exclude');
+const includeInput = includeField.control; const excludeInput = excludeField.control;
+const maskError = element('p', 'mask-error');
+maskError.id = 'mask-error'; maskError.setAttribute('role', 'alert');
+includeInput.setAttribute('aria-describedby', maskError.id); excludeInput.setAttribute('aria-describedby', maskError.id);
+function clearMaskError() {
+  maskError.textContent = ''; includeInput.removeAttribute('aria-invalid'); excludeInput.removeAttribute('aria-invalid');
+}
+maskBody.append(maskError);
+function validateMasks(): boolean {
+  const next = { include: includeInput.value.trim(), exclude: excludeInput.value.trim() };
+  clearMaskError();
+  const invalid = next.include.startsWith('!') || next.include.length > MAX_FILE_MASK_LENGTH ? includeInput : next.exclude.startsWith('!') || next.exclude.length > MAX_FILE_MASK_LENGTH ? excludeInput : null;
+  if (invalid) {
+    maskError.textContent = invalid.value.trim().startsWith('!') ? 'Do not start a mask with !. Use Exclude for patterns to omit.' : `Masks must be at most ${MAX_FILE_MASK_LENGTH} characters.`;
+    invalid.setAttribute('aria-invalid', 'true'); return false;
+  }
+  masks = next;
+  return true;
+}
+textControls.append(maskBody);
+form.append(searchWrap, modeRow, scopeRow, textControls, filterArea);
 const content = element('div', 'content');
+content.id = 'search-results'; content.setAttribute('role', 'tabpanel');
 panel.append(form, content); app.append(panel);
 function syncControls() {
   syncSearchField(); select.value = scope; filterArea.replaceChildren();
-  for (const [value, control] of modeButtons) control.setAttribute('aria-pressed', String(mode === value));
+  textControls.hidden = activeGroup !== 'text'; toggleRow.hidden = activeGroup !== 'text';
+  caseToggle.setAttribute('aria-pressed', String(matchCase)); wordToggle.setAttribute('aria-pressed', String(wholeWord)); regexToggle.setAttribute('aria-pressed', String(regex));
+  renderMaskHistory();
+  for (const [value, control] of modeButtons) {
+    control.setAttribute('aria-selected', String(activeGroup === value)); control.tabIndex = activeGroup === value ? 0 : -1;
+  }
+  content.setAttribute('aria-labelledby', `tab-${activeGroup}`);
   if (filter) {
     const label = element('span', 'filter-label', `${filter.kind === 'file' ? 'File' : 'Folder'}: ${filter.path}`);
     const clear = button('Clear', () => { contextVersion++; filter = undefined; syncControls(); schedule(true); focusInputOnDesktop(); });
     clear.setAttribute('aria-label', 'Clear file or folder filter'); filterArea.append(label, clear);
   }
 }
+function renderMaskHistory() {
+  const history = directory ? maskHistory.get(directory) ?? [] : [];
+  for (const [field, picker] of [['include', includeField.history], ['exclude', excludeField.history]] as const) {
+    const placeholder = document.createElement('option'); placeholder.value = ''; placeholder.textContent = 'History';
+    picker.replaceChildren(placeholder);
+    for (const value of maskValues(history, field)) {
+      const option = document.createElement('option'); option.value = value; option.textContent = value; picker.append(option);
+    }
+    picker.disabled = picker.options.length === 1;
+  }
+}
 function syncSearchField() {
-  searchField.update({ value: query, placeholder: mode === 'text' ? 'Search text' : 'Search files and symbols' });
+  searchField.update({ value: query, placeholder: `Search ${labels[activeGroup].toLowerCase()}` });
 }
 select.addEventListener('change', () => { contextVersion++; scope = select.value === 'all' ? 'all' : 'project'; remember(); schedule(true); });
 function hitButton(group: Group, hit: SearchHit, detail?: string): HTMLButtonElement {
@@ -257,18 +414,18 @@ function toolNotice(group: Group, tool: ToolStatus, provider?: SymbolProvider): 
     wrap.append(element('div', '', 'No index for this worktree.'));
     const create = button(indexing ? 'Creating index…' : 'Create index', () => void updateIndex()); create.disabled = indexing; wrap.append(create);
   } else {
-    wrap.append(element('div', '', tool.message || 'Search is unavailable.'));
+    wrap.append(element('div', 'tool-message', tool.message || 'Search is unavailable.'));
     wrap.append(button('Retry', () => { void refreshStatus(); schedule(true); }));
   }
   return wrap;
 }
 function section(group: Group): HTMLElement {
   const section = element('section', 'group'); const head = element('div', 'group-head');
-  const heading = element('h2', '', labels[group]); head.append(heading);
-  const result = data[group];
+  const heading = element('h2', 'sr-only', labels[group]); head.append(heading);
+  const result = data;
   const resolved = result && result !== 'loading' ? result : undefined;
   const provider = group === 'symbols' ? symbolProvider(resolved) : undefined;
-  if (result && result !== 'loading' && result.state === 'ready') head.append(element('span', 'count', `${result.results.length}${result.truncated ? '+' : ''}`));
+  if (result && result !== 'loading' && result.state === 'ready') head.append(element('span', 'count', `${result.results.length}${result.truncated ? '+' : ''} ${result.results.length === 1 && !result.truncated ? 'result' : 'results'}`));
   if (group === 'symbols' && provider === 'ast-index' && describeTool(group, resolved)?.state === 'ready') { const update = button(indexing ? 'Updating…' : 'Update index', () => void updateIndex(), 'text-button'); update.disabled = indexing; head.append(update); }
   section.append(head);
   if (group === 'symbols') {
@@ -291,9 +448,10 @@ function section(group: Group): HTMLElement {
     if (stale) section.append(element('p', 'notice stale-notice tool-message', stale.message || 'CodeGraph index may be out of date.'));
   }
   if (!query.trim()) { section.append(element('p', 'empty', 'Enter a search to see results.')); return section; }
+  if (group === 'text' && (includeInput.hasAttribute('aria-invalid') || excludeInput.hasAttribute('aria-invalid'))) { section.append(element('p', 'empty', 'Fix the file mask to search.')); return section; }
   if (!result || result === 'loading') { section.append(element('p', 'empty', 'Searching…')); return section; }
   if (result.state !== 'ready') { section.append(element('p', 'empty', result.message || 'Search is unavailable.')); return section; }
-  if (!result.results.length) { section.append(element('p', 'empty', 'No matches.')); return section; }
+  if (!result.results.length) { section.append(element('p', 'empty', result.truncated ? 'No matches in the limited results.' : 'No matches.')); return section; }
   if (group !== 'text') {
     for (const hit of [...result.results].sort ( (a, b) => Number(!!b.exact) - Number(!!a.exact))) section.append(hitButton(group, hit, hit.snippet));
   } else {
@@ -318,18 +476,23 @@ async function openPreview(hit: SearchHit) {
   catch (error) { if (seq === previewVersion && requestVersion === version && target === directory) preview = { error: message(error) }; }
   if (seq === previewVersion && requestVersion === version && target === directory) renderResults();
 }
-function previewPanel(): HTMLElement {
+function previewPanel(existingCode: HTMLElement | null): HTMLElement {
   const box = element('section', 'preview');
-  const head = element('div', 'preview-head'); const title = element('h2', 'preview-title', 'Preview'); title.tabIndex = -1; head.append(title);
-  const close = button('Close', () => {
+  box.setAttribute('aria-label', 'Preview');
+  const head = element('div', 'preview-head'); const title = element('div', 'preview-title preview-path', selected ? `${selected.path}${selected.line ? `:${selected.line}` : ''}` : ''); title.tabIndex = -1; head.append(title);
+  const close = button('', () => {
     const key = content.querySelector<HTMLElement>('.hit.selected')?.dataset.hitKey;
     previewVersion++; selected = null; preview = null; copyMessage = ''; addingToChat = false; renderResults();
     if (key) Array.from(content.querySelectorAll<HTMLButtonElement>('.hit')).find((hit) => hit.dataset.hitKey === key)?.focus();
     else focusInputOnDesktop();
-  }, 'text-button');
+  }, 'icon-button');
+  close.setAttribute('aria-label', 'Close preview'); close.title = 'Close preview';
+  const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  icon.setAttribute('viewBox', '0 0 24 24'); icon.setAttribute('aria-hidden', 'true');
+  const cross = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  cross.setAttribute('d', 'M6 6l12 12M18 6L6 18'); icon.append(cross); close.append(icon);
   close.dataset.previewControl = 'close'; head.append(close);
   box.append(head); if (!selected) return box;
-  box.append(element('div', 'preview-path', `${selected.path}${selected.line ? `:${selected.line}` : ''}`));
   const actions = element('div', 'preview-actions');
   const copy = button('Copy path', () => { const hit = selected; const seq = previewVersion; if (!hit) return; void host.writeClipboard(hit.path).then(() => { if (seq === previewVersion) { copyMessage = 'Path copied.'; renderResults(); } }).catch(() => { if (seq === previewVersion) { copyMessage = 'Could not copy path.'; renderResults(); } }); });
   copy.dataset.previewControl = 'copy'; actions.append(copy);
@@ -353,12 +516,17 @@ function previewPanel(): HTMLElement {
   else if (preview && 'error' in preview) box.append(element('p', 'notice', preview.error));
   else if (preview) {
     const loaded = preview;
-    const code = element('div', 'code'); code.setAttribute('aria-label', 'Read-only file preview');
-    loaded.lines.forEach((line, index) => {
-      const number = loaded.startLine + index;
-      const row = element('div', `code-line${number === selected?.line ? ' current' : ''}`);
-      row.append(element('span', 'line-number', String(number)), element('span', 'line-content', line || ' ')); code.append(row);
-    }); box.append(code);
+    if (loaded.truncated) box.append(element('p', 'preview-note', 'Showing a fragment of this file.'));
+    const code = existingCode ?? element('div', 'code');
+    if (!existingCode) {
+      code.setAttribute('aria-label', 'Read-only file preview');
+      loaded.lines.forEach((line, index) => {
+        const number = loaded.startLine + index;
+        const row = element('div', `code-line${number === selected?.line ? ' current' : ''}`);
+        row.append(element('span', 'line-number', String(number)), element('span', 'line-content', line || ' ')); code.append(row);
+      });
+    }
+    box.append(code);
   }
   return box;
 }
@@ -368,16 +536,24 @@ function renderResults() {
   const previewFocused = active?.classList.contains('preview-title');
   const previewControl = active?.dataset.previewControl;
   const engineFocused = active?.id === 'symbol-engine';
+  const loaded = preview && preview !== 'loading' && !('error' in preview) ? preview : null;
+  const existingCode = loaded && loaded === renderedPreview ? content.querySelector<HTMLElement>('.code') : null;
+  const codeScroll = existingCode ? { top: existingCode.scrollTop, left: existingCode.scrollLeft } : null;
   content.replaceChildren();
   if (!directory) { content.append(element('p', 'empty', 'Select a worktree to search.')); return; }
   if (statusError) { const error = element('div', 'notice status-error', `Tool operation failed: ${statusError}`); error.append(button('Retry', () => { void refreshStatus(); schedule(true); })); content.append(error); }
-  if (selected) content.append(previewPanel());
+  if (activeGroup === 'symbols' && indexError) { const error = element('div', 'notice status-error', indexError === 'Index update failed.' ? indexError : `Index update failed: ${indexError}`); error.append(button('Retry', () => void updateIndex())); content.append(error); }
+  if (selected) content.append(previewPanel(existingCode));
   const list = element('div', 'results');
-  const files = data.files; const symbols = data.symbols;
-  const filesExact = files && files !== 'loading' && files.state === 'ready' && files.results.some((hit) => hit.exact);
-  const symbolsExact = symbols && symbols !== 'loading' && symbols.state === 'ready' && symbols.results.some((hit) => hit.exact);
-  const order: Group[] = mode === 'text' ? ['text'] : symbolsExact && !filesExact ? ['symbols', 'files'] : ['files', 'symbols'];
-  for (const group of order) list.append(section(group)); content.append(list);
+  list.append(section(activeGroup)); content.append(list);
+  if (existingCode && codeScroll) {
+    existingCode.scrollTop = codeScroll.top; existingCode.scrollLeft = codeScroll.left;
+  } else if (loaded && selected?.line) {
+    const code = content.querySelector<HTMLElement>('.code');
+    const row = code?.querySelector<HTMLElement>('.code-line.current');
+    if (code && row) code.scrollTop += row.getBoundingClientRect().top - code.getBoundingClientRect().top - code.clientHeight / 2 + row.clientHeight / 2;
+  }
+  renderedPreview = loaded;
   if (focusKey) Array.from(content.querySelectorAll<HTMLButtonElement>('.hit')).find((hit) => hit.dataset.hitKey === focusKey)?.focus({ preventScroll: true });
   else if (previewFocused) content.querySelector<HTMLElement>('.preview-title')?.focus({ preventScroll: true });
   else if (previewControl) Array.from(content.querySelectorAll<HTMLButtonElement>('[data-preview-control]')).find((control) => control.dataset.previewControl === previewControl)?.focus({ preventScroll: true });
@@ -385,11 +561,6 @@ function renderResults() {
 }
 app.addEventListener('keydown', (event) => {
   if (event.isComposing || event.keyCode === 229) return;
-  if (event.key === 'Enter' && event.target === input) {
-    const first = Array.from(content.querySelectorAll<HTMLButtonElement>('.hit')).find((hit) => hit.offsetParent !== null);
-    if (first) { event.preventDefault(); first.click(); }
-    return;
-  }
   if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
   if (event.target !== input && !(event.target instanceof HTMLElement && event.target.classList.contains('hit'))) return;
   const hits = Array.from(content.querySelectorAll<HTMLButtonElement>('.hit')).filter((hit) => hit.offsetParent !== null);
@@ -399,6 +570,7 @@ app.addEventListener('keydown', (event) => {
 });
 host.onReady((ready) => {
   applyHostReady(ready, document.documentElement); deviceStorage = ready.features?.deviceStorage === true;
+  void loadMaskHistory();
   if (sessionId !== (ready.session?.id ?? null)) { sessionId = ready.session?.id ?? null; addingToChat = false; copyMessage = ''; renderResults(); }
   const coarsePointer = ready.device?.pointer === 'coarse' || (!ready.device && window.matchMedia('(pointer: coarse)').matches);
   mobileDevice = ready.device ? ready.device.formFactor !== 'desktop' : coarsePointer;
