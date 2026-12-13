@@ -4,8 +4,11 @@ body { margin: 0; background: var(--oc-bg); color: var(--oc-fg); font: inherit; 
 button, input, select { font: inherit; }
 button { cursor: pointer; }
 button:disabled { cursor: default; opacity: .55; }
-button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible { outline: 2px solid var(--oc-focus, var(--oc-primary)); outline-offset: 2px; }
+button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible, .code:focus-visible { outline: 2px solid var(--oc-focus, var(--oc-primary)); outline-offset: 2px; }
 .panel { min-width: 0; max-width: 720px; margin: 0 auto; padding: 18px 14px 28px; }
+.panel.showing-preview { display: flex; flex-direction: column; max-width: none; height: 100vh; height: 100dvh; margin: 0; padding: 0; }
+.search-area[hidden] { display: none; }
+.showing-preview .content { display: flex; flex: 1; min-height: 0; margin-top: 0; }
 h2 { margin: 0; font-size: 13px; font-weight: 650; }
 p { margin: 0; }
 .search-area { padding: 10px; border: 1px solid var(--oc-border); border-radius: 10px; background: var(--oc-elevated, var(--oc-bg)); }
@@ -69,15 +72,17 @@ select { max-width: 70%; padding: 5px 24px 5px 8px; border: 1px solid var(--oc-b
 .install { display: block; margin-top: 5px; color: var(--oc-fg); font-size: 11px; overflow-wrap: anywhere; }
 .status-error { margin-bottom: 12px; border: 1px solid var(--oc-border); }
 .status-error .small-button { margin-left: 8px; }
-.preview { margin-bottom: 16px; padding: 12px; border: 1px solid var(--oc-border); border-radius: 9px; background: var(--oc-elevated, var(--oc-bg)); }
-.icon-button { display: grid; place-items: center; width: 28px; height: 28px; margin-left: auto; padding: 5px; border: 0; border-radius: 4px; background: transparent; color: var(--oc-muted); }
-.icon-button:hover { background: var(--oc-hover); color: var(--oc-fg); }
-.icon-button svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; }
-.preview-path { flex: 1; min-width: 0; color: var(--oc-muted); font-size: 11px; line-height: 1.4; overflow-wrap: anywhere; }
-.preview-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 10px 0; }
+.preview { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; }
+.preview-head { align-items: baseline; gap: 12px; padding: 10px 14px 0; }
+.preview-back { flex: none; min-width: 32px; min-height: 32px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--oc-primary-text, var(--oc-fg)); font-size: 16px; font-weight: 600; }
+.preview-back:hover { background: var(--oc-hover); }
+.preview-path { flex: 1; min-width: 0; padding: 5px 0; color: var(--oc-fg); font-size: 12px; font-weight: 600; line-height: 1.4; overflow-wrap: anywhere; }
+.preview-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 4px 14px 10px; }
 .copy-status { color: var(--oc-muted); font-size: 11px; }
-.preview-note { margin: 0 0 8px; color: var(--oc-muted); font-size: 11px; line-height: 1.5; }
-.code { max-height: 320px; overflow: auto; padding: 8px 0; border: 1px solid var(--oc-border); border-radius: 6px; background: var(--oc-bg); font: 11px/1.6 ui-monospace, monospace; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+.preview-note { margin: 0 14px 8px; color: var(--oc-muted); font-size: 11px; line-height: 1.5; }
+.preview > .empty, .preview > .notice { margin: 0 14px; }
+.code { flex: 1; min-height: 0; overflow: auto; padding: 8px 0; font: 11px/1.6 ui-monospace, monospace; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+.code:focus-visible { outline-offset: -2px; }
 .code-line { display: flex; min-width: max-content; padding-right: 12px; }
 .code-line.current { background: var(--oc-selection); }
 .line-number { width: 42px; flex: none; padding: 0 10px 0 5px; color: var(--oc-muted); text-align: right; user-select: none; }
@@ -87,6 +92,6 @@ html[data-touch="true"] .search-wrap .oc-sdk-search .oc-sdk-input { min-height: 
 html[data-touch="true"] .search-wrap .oc-sdk-search-clear { width: 44px; height: 44px; right: 0; }
 html[data-touch="true"] select { min-height: 44px; font-size: 16px; }
 html[data-touch="true"] .mode-button, html[data-touch="true"] .small-button, html[data-touch="true"] .text-button, html[data-touch="true"] .hit, html[data-touch="true"] .file-group summary { min-height: 44px; }
-html[data-touch="true"] .icon-button { width: 44px; height: 44px; }
+html[data-touch="true"] .preview-back { min-width: 44px; min-height: 44px; }
 html[data-touch="true"] .text-toggle, html[data-touch="true"] .mask-clear, html[data-touch="true"] .mask-input-row .mask-history-select { width: 44px; height: 44px; }
 html[data-touch="true"] .mask-field input { min-height: 44px; font-size: 16px; }

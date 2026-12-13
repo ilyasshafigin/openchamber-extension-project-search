@@ -2,6 +2,7 @@ import { connectHost, type GuestItem } from '@openchamber/sdk';
 import { applyHostReady, GUEST_UI_LOOK_CSS, mountSearchField } from '@openchamber/sdk/ui';
 import type { SearchRequest, SearchResponse, SearchHit, StatusResponse, ToolStatus, PreviewResponse, SymbolEngine, SymbolProvider } from '../shared/protocol';
 import { MAX_FILE_MASK_LENGTH } from '../shared/protocol';
+import { highlightPreview, type PreviewToken } from './highlight';
 
 const root = document.getElementById('app');
 if (!root) throw new Error('Panel container not found');
@@ -48,8 +49,11 @@ let activeId: string | null = null;
 let timer: ReturnType<typeof setTimeout> | undefined;
 let data: SearchResponse | 'loading' | null = null;
 let selected: SearchHit | null = null;
+let selectedHitKey: string | null = null;
+let resultsScroll = { top: 0, left: 0 };
 let preview: PreviewResponse | 'loading' | { error: string } | null = null;
 let renderedPreview: PreviewResponse | null = null;
+let previewTokens: PreviewToken[][] | null = null;
 let copyMessage = '';
 let addingToChat = false;
 let readyItemFingerprint = '';
@@ -166,7 +170,7 @@ function loadMaskHistory(): Promise<void> {
 function invalidate() {
   version++; previewVersion++; clearTimeout(timer);
   if (activeId) void request('/cancel', { id: activeId }).catch(() => {});
-  activeId = null; data = null; selected = null; preview = null; copyMessage = ''; addingToChat = false;
+  activeId = null; data = null; selected = null; selectedHitKey = null; preview = null; copyMessage = ''; addingToChat = false;
 }
 function schedule(immediate = false) {
   invalidate(); const valid = activeGroup !== 'text' || validateMasks(); renderResults();
@@ -371,8 +375,9 @@ function syncSearchField() {
 }
 select.addEventListener('change', () => { contextVersion++; scope = select.value === 'all' ? 'all' : 'project'; remember(); schedule(true); });
 function hitButton(group: Group, hit: SearchHit, detail?: string): HTMLButtonElement {
-  const btn = button('', () => void openPreview(hit), 'hit');
-  btn.dataset.hitKey = JSON.stringify([group, hit.path, hit.line ?? null, hit.column ?? null, hit.name ?? null, hit.kind ?? null, hit.snippet ?? null]);
+  const key = JSON.stringify([group, hit.path, hit.line ?? null, hit.column ?? null, hit.name ?? null, hit.kind ?? null, hit.snippet ?? null]);
+  const btn = button('', () => void openPreview(hit, key), 'hit');
+  btn.dataset.hitKey = key;
   const primary = element('span', 'hit-title', hit.name || hit.path.split('/').pop() || hit.path);
   if (group === 'symbols' && hit.kind) primary.append(element('span', 'hit-kind', hit.kind));
   const path = element('span', 'hit-path', `${hit.path}${hit.line ? `:${hit.line}` : ''}`);
@@ -388,7 +393,7 @@ function hitButton(group: Group, hit: SearchHit, detail?: string): HTMLButtonEle
     }
     snippet.append(document.createTextNode(detail.slice(offset))); btn.append(snippet);
   }
-  if (selected === hit) btn.classList.add('selected');
+  if (selectedHitKey === key) btn.classList.add('selected');
   return btn;
 }
 function symbolProvider(result?: SearchResponse): SymbolProvider | undefined {
@@ -467,31 +472,45 @@ function section(group: Group): HTMLElement {
   if (result.truncated) section.append(element('p', 'result-note', 'Showing limited results.'));
   return section;
 }
-async function openPreview(hit: SearchHit) {
+async function openPreview(hit: SearchHit, key: string) {
   if (!directory) return;
+  const scroller = document.scrollingElement;
+  resultsScroll = { top: scroller?.scrollTop ?? 0, left: scroller?.scrollLeft ?? 0 };
+  selectedHitKey = key;
   const target = directory; const requestVersion = version; const seq = ++previewVersion;
-  selected = hit; preview = 'loading'; copyMessage = ''; addingToChat = false; renderResults();
-  content.querySelector<HTMLElement>('.preview-title')?.focus();
-  try { const result = await request<PreviewResponse>('/preview', { directory: target, path: hit.path, ...(hit.line ? { line: hit.line } : {}) }); if (seq === previewVersion && requestVersion === version && target === directory) preview = result; }
+  selected = hit; preview = 'loading'; previewTokens = null; copyMessage = ''; addingToChat = false; renderResults();
+  content.querySelector<HTMLElement>('.preview-title')?.focus({ preventScroll: true });
+  try {
+    const result = await request<PreviewResponse>('/preview', { directory: target, path: hit.path, ...(hit.line ? { line: hit.line } : {}) });
+    if (seq === previewVersion && requestVersion === version && target === directory) {
+      const tokens = await highlightPreview(hit.path, result.lines);
+      if (seq === previewVersion && requestVersion === version && target === directory) {
+        preview = result;
+        previewTokens = tokens;
+      }
+    }
+  }
   catch (error) { if (seq === previewVersion && requestVersion === version && target === directory) preview = { error: message(error) }; }
   if (seq === previewVersion && requestVersion === version && target === directory) renderResults();
+}
+function closePreview() {
+  if (!selected) return;
+  const key = selectedHitKey;
+  previewVersion++; selected = null; preview = null; previewTokens = null; copyMessage = ''; addingToChat = false; renderResults();
+  const scroller = document.scrollingElement;
+  if (scroller) { scroller.scrollTop = resultsScroll.top; scroller.scrollLeft = resultsScroll.left; }
+  const hit = Array.from(content.querySelectorAll<HTMLButtonElement>('.hit')).find((item) => item.dataset.hitKey === key);
+  if (hit && hit.offsetParent !== null) hit.focus({ preventScroll: true });
+  else focusInputOnDesktop();
 }
 function previewPanel(existingCode: HTMLElement | null): HTMLElement {
   const box = element('section', 'preview');
   box.setAttribute('aria-label', 'Preview');
-  const head = element('div', 'preview-head'); const title = element('div', 'preview-title preview-path', selected ? `${selected.path}${selected.line ? `:${selected.line}` : ''}` : ''); title.tabIndex = -1; head.append(title);
-  const close = button('', () => {
-    const key = content.querySelector<HTMLElement>('.hit.selected')?.dataset.hitKey;
-    previewVersion++; selected = null; preview = null; copyMessage = ''; addingToChat = false; renderResults();
-    if (key) Array.from(content.querySelectorAll<HTMLButtonElement>('.hit')).find((hit) => hit.dataset.hitKey === key)?.focus();
-    else focusInputOnDesktop();
-  }, 'icon-button');
-  close.setAttribute('aria-label', 'Close preview'); close.title = 'Close preview';
-  const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  icon.setAttribute('viewBox', '0 0 24 24'); icon.setAttribute('aria-hidden', 'true');
-  const cross = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-  cross.setAttribute('d', 'M6 6l12 12M18 6L6 18'); icon.append(cross); close.append(icon);
+  const head = element('div', 'preview-head');
+  const close = button('←', closePreview, 'preview-back');
+  close.setAttribute('aria-label', 'Back to results');
   close.dataset.previewControl = 'close'; head.append(close);
+  const title = element('h2', 'preview-title preview-path', selected ? `${selected.path}${selected.line ? `:${selected.line}` : ''}` : ''); title.tabIndex = -1; head.append(title);
   box.append(head); if (!selected) return box;
   const actions = element('div', 'preview-actions');
   const copy = button('Copy path', () => { const hit = selected; const seq = previewVersion; if (!hit) return; void host.writeClipboard(hit.path).then(() => { if (seq === previewVersion) { copyMessage = 'Path copied.'; renderResults(); } }).catch(() => { if (seq === previewVersion) { copyMessage = 'Could not copy path.'; renderResults(); } }); });
@@ -520,10 +539,17 @@ function previewPanel(existingCode: HTMLElement | null): HTMLElement {
     const code = existingCode ?? element('div', 'code');
     if (!existingCode) {
       code.setAttribute('aria-label', 'Read-only file preview');
+      code.tabIndex = 0;
       loaded.lines.forEach((line, index) => {
         const number = loaded.startLine + index;
         const row = element('div', `code-line${number === selected?.line ? ' current' : ''}`);
-        row.append(element('span', 'line-number', String(number)), element('span', 'line-content', line || ' ')); code.append(row);
+        const text = element('span', 'line-content');
+        const tokens = previewTokens?.[index];
+        if (tokens?.length) for (const token of tokens) {
+          const span = element('span', '', token.content); if (token.color) span.style.color = token.color; text.append(span);
+        }
+        else text.textContent = line || ' ';
+        row.append(element('span', 'line-number', String(number)), text); code.append(row);
       });
     }
     box.append(code);
@@ -534,18 +560,25 @@ function renderResults() {
   const active = document.activeElement as HTMLElement | null;
   const focusKey = active?.classList.contains('hit') ? active.dataset.hitKey : undefined;
   const previewFocused = active?.classList.contains('preview-title');
+  const codeFocused = active?.classList.contains('code');
   const previewControl = active?.dataset.previewControl;
   const engineFocused = active?.id === 'symbol-engine';
   const loaded = preview && preview !== 'loading' && !('error' in preview) ? preview : null;
   const existingCode = loaded && loaded === renderedPreview ? content.querySelector<HTMLElement>('.code') : null;
   const codeScroll = existingCode ? { top: existingCode.scrollTop, left: existingCode.scrollLeft } : null;
+  panel.classList.toggle('showing-preview', !!selected);
+  form.hidden = !!selected;
+  if (selected) { content.removeAttribute('role'); content.removeAttribute('aria-labelledby'); }
+  else { content.setAttribute('role', 'tabpanel'); content.setAttribute('aria-labelledby', `tab-${activeGroup}`); }
   content.replaceChildren();
   if (!directory) { content.append(element('p', 'empty', 'Select a worktree to search.')); return; }
-  if (statusError) { const error = element('div', 'notice status-error', `Tool operation failed: ${statusError}`); error.append(button('Retry', () => { void refreshStatus(); schedule(true); })); content.append(error); }
-  if (activeGroup === 'symbols' && indexError) { const error = element('div', 'notice status-error', indexError === 'Index update failed.' ? indexError : `Index update failed: ${indexError}`); error.append(button('Retry', () => void updateIndex())); content.append(error); }
   if (selected) content.append(previewPanel(existingCode));
-  const list = element('div', 'results');
-  list.append(section(activeGroup)); content.append(list);
+  else {
+    if (statusError) { const error = element('div', 'notice status-error', `Tool operation failed: ${statusError}`); error.append(button('Retry', () => { void refreshStatus(); schedule(true); })); content.append(error); }
+    if (activeGroup === 'symbols' && indexError) { const error = element('div', 'notice status-error', indexError === 'Index update failed.' ? indexError : `Index update failed: ${indexError}`); error.append(button('Retry', () => void updateIndex())); content.append(error); }
+    const list = element('div', 'results');
+    list.append(section(activeGroup)); content.append(list);
+  }
   if (existingCode && codeScroll) {
     existingCode.scrollTop = codeScroll.top; existingCode.scrollLeft = codeScroll.left;
   } else if (loaded && selected?.line) {
@@ -556,11 +589,16 @@ function renderResults() {
   renderedPreview = loaded;
   if (focusKey) Array.from(content.querySelectorAll<HTMLButtonElement>('.hit')).find((hit) => hit.dataset.hitKey === focusKey)?.focus({ preventScroll: true });
   else if (previewFocused) content.querySelector<HTMLElement>('.preview-title')?.focus({ preventScroll: true });
+  else if (codeFocused) content.querySelector<HTMLElement>('.code')?.focus({ preventScroll: true });
   else if (previewControl) Array.from(content.querySelectorAll<HTMLButtonElement>('[data-preview-control]')).find((control) => control.dataset.previewControl === previewControl)?.focus({ preventScroll: true });
   else if (engineFocused) content.querySelector<HTMLSelectElement>('#symbol-engine')?.focus({ preventScroll: true });
 }
 app.addEventListener('keydown', (event) => {
   if (event.isComposing || event.keyCode === 229) return;
+  if (selected) {
+    if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closePreview(); }
+    return;
+  }
   if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
   if (event.target !== input && !(event.target instanceof HTMLElement && event.target.classList.contains('hit'))) return;
   const hits = Array.from(content.querySelectorAll<HTMLButtonElement>('.hit')).filter((hit) => hit.offsetParent !== null);
